@@ -34,8 +34,8 @@ Every tool invocation goes through three tiers:
 | Tier | Result | Examples |
 | --- | --- | --- |
 | Static allow | Runs immediately | local `apply_patch`, `lsp`, `skill`, `todowrite`, `question`, `ls`, `git status --short`, `gh pr view` metadata reads, `date` |
-| Static block | Never executes | `sudo`, `rm -rf /`, `chmod 777`, `mkfs`, `shutdown`, command substitution (`$(...)`) and subshell grouping |
-| LLM review | Reviewer returns `ALLOW` or `BLOCK` | external reads, edits, network calls, remote mutations, installs, force-push, recursive deletion |
+| Static block | Never executes | `sudo`, `rm -rf /`, `chmod 777`, `mkfs`, `shutdown`, dynamic shell syntax in positions where the shell executes it (`$(...)`, backticks, `<(...)`, unquoted subshell `(`), and syntax the shell itself cannot parse (unbalanced quotes, unterminated heredocs) |
+| LLM review | Reviewer returns `ALLOW` or `BLOCK` | external reads, edits, network calls, remote mutations, installs, force-push, recursive deletion, and quoted metacharacters such as `git commit -m "feat(x): (#12)"` |
 
 OpenCode v2 renames several tools at runtime (`bash` → `shell`, `apply_patch` → `patch`, `task` → `subagent`) and uses `path` instead of `filePath` in the `read`, `write`, and `edit` tools. The plugin recognizes both names and both field spellings everywhere (tool hook, path inspection, static rules, and permission actions), so the same review policy applies on v1 and v2.
 
@@ -233,8 +233,9 @@ Static tier rules are implemented in `src/index.ts`:
 - `AUTO_PERMITTED` controls commands that bypass the LLM.
 - `AUTO_PERMITTED_COMPOUND` controls narrowly defined read-only command chains that bypass the LLM.
 - `AUTO_BLOCKED` controls commands that are always rejected.
-- `defeatsAutoPermit` prevents shell composition, redirection, substitution, pipes, backgrounding, and secret-looking variables from bypassing LLM review.
+- `defeatsAutoPermit` prevents shell composition, redirection, substitution, pipes, backgrounding, secret-looking variables, and any paren or backtick character from bypassing LLM review.
 - `analyzeCommand` labels risky command behavior for the reviewer prompt.
+- `src/shell-lex.ts` (`scanShell`) is the single owner of shell syntax facts: quote state, escapes, and heredocs decide which metacharacters can execute code. New shell parsing belongs there, not in regexes over the raw command.
 - `STATICALLY_ALLOWED_TOOLS` identifies local operations that can bypass LLM review, including well-formed `apply_patch` calls confined to the project.
 - `inspectToolPaths` canonicalizes nested file targets and shell path operands so symlink escapes cannot receive a static allow or reach review under a misleading lexical path.
 - `removeNativePrompts` converts native `ask` rules to plugin-enforced pre-execution review while retaining `deny` rules. It is idempotent so repeated transform replays do not accumulate duplicate rules.
@@ -274,7 +275,7 @@ Tool outputs and reasoning blocks are excluded. The current invocation is includ
 
 File-content tools (`write` and `edit`) carry ordinary file data, so their payloads are projected as a bounded preview of up to 4,000 characters per field with the exact payload size and an explicit omission count; the canonical target paths still gate the decision. Content that matches a secret pattern fails closed, exactly as with patches. Oversized patches (over 8,000 characters), unknown-tool payloads that exceed the serializer's array, object, nesting, or total-size limits, and overlong path or shell summaries block before review rather than silently authorizing a partial projection.
 
-Current shell commands retain their reviewable control structure but pass through deterministic redaction for authorization headers, secret-named assignments and options, private keys, common credential formats, URL paths, and URL query values. External or ambiguous `apply_patch` calls include their patch text so the reviewer can inspect the exact change; detected secrets and oversized patches still fail closed. Raw recent shell commands are never retransmitted. Shell reviews also include canonicalized path operands and the effective working directory. Command substitution (`$(...)`), process substitution, backticks, and subshell grouping block before reviewer submission because they can execute code the reviewer cannot see. Plain `$VAR` references cannot execute code, so they go to the reviewer with an explicit `env-expansion` behavior naming the variables (secret-looking names get a `secret-expansion` warning instead); the variable values are never visible to the reviewer, and the reviewer decides whether the unknown values are acceptable for that command. Ambiguous quoting or path resolution, and other shell forms whose effective targets cannot be represented exactly, also block. Pattern-based redaction cannot recognize every possible opaque credential, so secrets should still be supplied through environment variables or protected files rather than literal command-line arguments. Reviewer context can be sent to a different provider than the parent conversation; choose the reviewer provider according to your data-handling requirements.
+Current shell commands retain their reviewable control structure but pass through deterministic redaction for authorization headers, secret-named assignments and options, private keys, common credential formats, URL paths, and URL query values. External or ambiguous `apply_patch` calls include their patch text so the reviewer can inspect the exact change; detected secrets and oversized patches still fail closed. Raw recent shell commands are never retransmitted. Shell reviews also include canonicalized path operands and the effective working directory. Command substitution (`$(...)`) and backticks outside single quotes, process substitution (`<(...)`, `>(...)`), and unquoted subshell grouping (`(`) block before reviewer submission because they can execute code the reviewer cannot see; a lone closing paren (`case x in a) …`) never blocks because it executes nothing. The same characters inside single or double quotes, or after a backslash, are literal arguments: `git commit -m "fix (parser)"`, `git log --format='%h (%an)'`, and `find . \( -name "*.ts" \)` reach the reviewer as readable text. Heredocs classify by delimiter: a `<<'EOF'` body is inert text (even containing `$(...)` or backticks), while an unquoted `<<EOF` body still blocks on `$(...)` and backticks because the shell expands them. Commands containing a paren or backtick anywhere can never take the static-allow tier; at most they are reviewed. Plain `$VAR` references cannot execute code, so they go to the reviewer with an explicit `env-expansion` behavior naming the variables (secret-looking names get a `secret-expansion` warning instead); the variable values are never visible to the reviewer, and the reviewer decides whether the unknown values are acceptable for that command. Unbalanced quotes, unterminated heredoc bodies, and other forms the shell itself could not parse block with a "could not be parsed" reason, as do shell forms whose effective targets cannot be represented exactly. Pattern-based redaction cannot recognize every possible opaque credential, so secrets should still be supplied through environment variables or protected files rather than literal command-line arguments. Reviewer context can be sent to a different provider than the parent conversation; choose the reviewer provider according to your data-handling requirements.
 
 ## Troubleshooting
 
@@ -296,7 +297,19 @@ Denials of the form `Auto-reviewer cannot safely review incomplete <tool> argume
 
 - A command line or file payload that matches a secret pattern (for example, a `KEY=value` assignment or a bearer token on the command line). Move the secret into an environment variable or a protected file.
 - A shell command longer than 8,000 characters, such as a large heredoc. Use the `write` tool for file content instead of shell redirection.
-- Shell syntax whose path targets cannot be verified, such as unbalanced quoting.
+- Shell or heredoc syntax the scanner could not parse, such as unbalanced quoting. Quoted metacharacters are no longer in this category: `(`, backticks, and `$(` inside single quotes, inside double quotes (except `$(`/backtick), or after a backslash are literal arguments and go to review.
+
+### Debug One Command
+
+Replay any denial offline with the oneshot classifier runner; no OpenCode session is needed:
+
+```bash
+bun run review 'git commit -m "feat(x): y (#12)"'    # prints ALLOW (static) / REVIEW / BLOCK + reason
+bun run review --all                                 # replays the golden fixture set
+bun run review --llm --model provider/model 'cmd'    # also asks the real reviewer agent via the CLI
+```
+
+Exit codes: 0 allowed or reviewable, 1 blocked, 2 reviewer-invocation or usage failure. Flags: `--cwd`, `--json`, `--timeout`. The static tier mirrors the production gates, so a command the plugin denied should print `BLOCK` here with the same reason.
 - Unknown-tool payloads that exceed the serializer's size, nesting, or item-count limits.
 
 If a legitimate workflow is repeatedly blocked, adjust the corresponding limit or pattern in `src/index.ts` and rerun the test suite.
