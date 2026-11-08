@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import autoMode from "../src/index.ts"
+import { shellFixtures } from "./shell-fixtures.ts"
 
 type ReviewerSession = {
   id: string
@@ -1846,4 +1847,56 @@ describe("permission events", () => {
     })
     expect(state.promptCalls).toBe(1)
   })
+})
+
+// Golden set: every complex shell command must land in its declared tier on
+// both production surfaces (tool.execute.before and permission evaluate).
+// Fixtures live in shell-fixtures.ts; block.reason is a substring shared by the
+// denial text on both surfaces.
+describe("shell classification golden set", () => {
+  for (const fixture of shellFixtures) {
+    const label = fixture.command.replace(/\s+/g, " ").trim().slice(0, 70)
+
+    test(`tool hook ${fixture.verdict}: ${label}`, async () => {
+      if (fixture.verdict === "allow") {
+        const { hooks, state } = await makeHooks("BLOCK: static-allow fixture must not reach the reviewer")
+        await executeBefore(hooks, "bash", { command: fixture.command })
+        expect(state.promptCalls).toBe(0)
+      } else if (fixture.verdict === "review") {
+        const { hooks, state } = await makeHooks("ALLOW: review fixture placeholder")
+        await executeBefore(hooks, "bash", { command: fixture.command })
+        expect(state.promptCalls).toBe(1)
+      } else {
+        const { hooks, state } = await makeHooks("ALLOW: block fixture must not reach the reviewer")
+        await expect(executeBefore(hooks, "bash", { command: fixture.command })).rejects.toThrow(fixture.reason ?? "blocked")
+        expect(state.promptCalls).toBe(0)
+      }
+    })
+
+    test(`permission evaluate ${fixture.verdict}: ${label}`, async () => {
+      const canned = fixture.verdict === "review" ? "ALLOW: review fixture placeholder" : "BLOCK: fixture must not reach the reviewer"
+      const { hooks, state } = await makeHooks(canned)
+      const event = {
+        sessionID: "session",
+        action: "bash",
+        resources: ["/workspace/project"],
+        metadata: { command: fixture.command },
+        effect: "ask",
+      }
+
+      await hooks.permissionHooks["evaluate"]?.(event)
+
+      if (fixture.verdict === "block") {
+        expect(event.effect).toBe("deny")
+        expect(String(event.message ?? "")).toContain(fixture.reason ?? "blocked")
+        expect(state.promptCalls).toBe(0)
+      } else if (fixture.verdict === "allow") {
+        expect(event.effect).toBe("allow")
+        expect(state.promptCalls).toBe(0)
+      } else {
+        expect(event.effect).toBe("allow")
+        expect(state.promptCalls).toBe(1)
+      }
+    })
+  }
 })
