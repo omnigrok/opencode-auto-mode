@@ -13,7 +13,8 @@
   ],
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "review": "bun scripts/review.ts"
   },
   "keywords": [
     "opencode",
