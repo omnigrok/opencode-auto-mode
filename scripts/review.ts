@@ -95,10 +95,18 @@ function parseDecisionLine(text: string): "allow" | "block" | null {
 function runReviewerAgent(message: string, model: string | null, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const args = ["run", "--agent", "auto-reviewer", ...(model ? ["--model", model] : []), message]
-    execFile("opencode", args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`${error.message}${stderr.trim() ? `\nstderr: ${stderr.trim().slice(0, 400)}` : ""}`))
-      else resolve(stdout)
+    // The child would block reading an inherited open stdin pipe, so stdin
+    // is closed immediately; opencode then treats the argv message as complete.
+    const child = execFile("opencode", args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        const failure = error as Error & { code?: number | string; killed?: boolean; signal?: string }
+        // error.message repeats the full argv including the multi-KB review
+        // message; keep it out so the operator can see the real cause.
+        const cause = failure.killed ? `timed out after ${timeoutMs}ms (signal ${failure.signal ?? "kill"})` : `exited with code ${failure.code ?? failure.signal ?? "unknown"}`
+        reject(new Error(`opencode run ${cause}${stderr.trim() ? `; stderr: ${stderr.trim().slice(0, 400)}` : ""}`))
+      } else resolve(stdout)
     })
+    child.stdin?.end()
   })
 }
 
