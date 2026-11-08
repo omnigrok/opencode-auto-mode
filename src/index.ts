@@ -5,6 +5,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import type { Plugin as PluginNS } from "@opencode/plugin"
 import { Plugin } from "@opencode/plugin"
 
+import { scanShell } from "./shell-lex.js"
+
 type Context = PluginNS.Context
 
 // @opencode/plugin only exports the Plugin namespace, so the domain input types
@@ -293,9 +295,9 @@ async function inspectToolPaths(tool: string, args: Record<string, unknown>, dir
   const pathValues = collectPathValues(tool, args)
   let ambiguousShellSyntax = false
   if (SHELL_TOOL_NAMES.has(tool) && typeof args.command === "string") {
-    const shellWords = shellPathWords(args.command)
-    const tokens = shellWords.words
-    ambiguousShellSyntax = shellWords.ambiguous
+    const scan = scanShell(args.command)
+    const tokens = scan.words
+    ambiguousShellSyntax = scan.ambiguous
     const considerPath = async (candidate: string) => {
       const value = candidate.replace(/^(['"])(.*)\1$/, "$2")
       if (!value || /^(?:https?:|\$|\||&&|;|&)/.test(value)) return
@@ -644,58 +646,7 @@ async function gatherContext(session: SessionDomain, directory: string, sessionI
   return { ...conversation, ...git, projectDoc }
 }
 
-// --- Shell path parsing ---
-
-function roughTokenize(command: string): string[] {
-  const tokens: string[] = []
-  let current = ""
-  let quote: string | null = null
-  for (const character of command) {
-    if (quote) { current += character; if (character === quote) quote = null; continue }
-    if (character === '"' || character === "'") { quote = character; current += character; continue }
-    if (/\s/.test(character)) { if (current) tokens.push(current); current = ""; continue }
-    current += character
-  }
-  if (current) tokens.push(current)
-  return tokens
-}
-
-function shellPathWords(command: string): { words: string[]; ambiguous: boolean } {
-  const words: string[] = []
-  let current = ""
-  let quote: "'" | '"' | null = null
-  let ambiguous = false
-  const flush = () => { if (current) words.push(current); current = "" }
-  for (let index = 0; index < command.length; index++) {
-    const character = command[index] ?? ""
-    if (quote) {
-      if (character === quote) { quote = null }
-      else if (character === "\\" && quote === '"') {
-        const escaped = command[index + 1]
-        if (escaped === undefined) { ambiguous = true }
-        else if (["$", "`", '"', "\\"].includes(escaped)) { current += escaped; index += 1 }
-        else if (escaped === "\n") { index += 1 }
-        else { ambiguous = true; current += `\\${escaped}`; index += 1 }
-      } else {
-        // $ inside double quotes is plain expansion (labeled by
-        // env-expansion); backticks are command substitution (hard-blocked
-        // earlier by analyzeCommand).
-        if (quote === '"' && character === "`") ambiguous = true
-        current += character
-      }
-      continue
-    }
-    if (character === "'" || character === '"') { quote = character; continue }
-    if (character === "\\") { const escaped = command[index + 1]; if (escaped === undefined) { ambiguous = true } else { current += escaped; index += 1 }; continue }
-    // Plain $VAR references are reviewable (env-expansion behavior); only
-    // substitution and grouping constructs leave path targets unverifiable.
-    if (character === "`" || character === "(" || character === ")") ambiguous = true
-    if (/\s/.test(character) || character === ";" || character === "|" || character === "&") { flush(); continue }
-    current += character
-  }
-  flush()
-  return { words, ambiguous: ambiguous || quote !== null }
-}
+// --- Shell scanning lives in src/shell-lex.ts (scanShell) ---
 
 function gitArguments(tokens: string[]): { subcommand: string; args: string[] } | null {
   const gitIndex = tokens.findIndex((token) => token === "git")
@@ -711,14 +662,15 @@ function gitArguments(tokens: string[]): { subcommand: string; args: string[] } 
 
 function analyzeCommand(command: string): Analysis {
   if (redactShellCommand(command) !== command && /`|\$\(|[<>]\(/.test(command)) return { behaviors: [], hardBlockReason: "redacted secret value contains executable shell substitution" }
-  // Only constructs that can execute code are hard-blocked: backticks and any
-  // open paren (command substitution $(...), process substitution <(...) /
-  // >(...), subshell/grouping (...)). Plain $VAR references carry no code and
-  // go to the reviewer with an explicit behavior instead.
-  if (/`|\(/.test(command)) return { behaviors: [], hardBlockReason: "dynamic shell expansion or grouping cannot be safely reviewed" }
+  // scanShell decides which metacharacters sit where the shell would execute
+  // them; quoted or escaped parens and backticks are literal argv text.
+  const scan = scanShell(command)
+  if (scan.dynamic.length > 0) return { behaviors: [], hardBlockReason: "dynamic shell expansion or grouping cannot be safely reviewed" }
+  // Syntax the shell itself could not parse cannot be reviewed either.
+  if (scan.ambiguous) return { behaviors: [], hardBlockReason: "shell quoting or heredoc could not be parsed" }
   for (const blocked of AUTO_BLOCKED) { if (blocked.pattern.test(command)) return { behaviors: [], hardBlockReason: blocked.reason } }
   const behaviors: string[] = []
-  const git = gitArguments(roughTokenize(command))
+  const git = gitArguments(scan.words)
   if (git?.subcommand === "push" && git.args.some((arg) => arg === "-f" || arg === "--force" || arg === "--force-if-includes" || arg.startsWith("--force-with-lease") || (arg.startsWith("+") && arg.length > 1))) behaviors.push("force-push: overwrites remote Git history")
   if (git?.subcommand === "branch" && git.args.some((arg) => arg === "-d" || arg === "-D" || arg === "--delete" || /^-[^-]*[dD]/.test(arg))) behaviors.push("branch-delete: deletes a Git branch")
   if (git?.subcommand === "worktree" && ["remove", "rm"].includes(git.args[0] ?? "")) behaviors.push("worktree-remove: removes a linked Git working tree")
@@ -743,6 +695,7 @@ function defeatsAutoPermit(command: string): boolean {
   if (/\r\n/.test(command)) return true
   if (/(?:>>|[0-9]?>(?!>))/.test(command)) return true
   if (/`|\$\(/.test(command)) return true
+  if (/[()`]/.test(command)) return true
   if (/[<>]\(/.test(command)) return true
   if (/(?<!\|)\|(?!\|)/.test(command)) return true
   if (SECRET_ENV_VAR.test(command)) return true
@@ -758,6 +711,38 @@ function staticDecision(command: string, permission: string, analysis: Analysis)
   if (defeatsAutoPermit(command)) return null
   if (AUTO_PERMITTED.some((pattern) => pattern.test(command))) return { allowed: true, reason: "conservative read-only command", source: "static-allow" as const }
   return null
+}
+
+// --- Public exports for the oneshot CLI (scripts/review.ts) and lexer tests ---
+
+export type ShellCommandTier = {
+  verdict: "allow" | "review" | "block"
+  reason: string
+  incomplete: boolean
+  behaviors: string[]
+}
+
+// Mirrors the production permission-evaluation gates: analyzeCommand hard
+// blocks, static allow/block decision, then redaction-projection fail-closed.
+export function classifyShellCommand(command: string, directory: string): ShellCommandTier {
+  const raw = command.trim()
+  const analysis = analyzeCommand(raw)
+  const staticResult = staticDecision(raw, "shell", analysis)
+  if (staticResult) return { verdict: staticResult.allowed ? "allow" : "block", reason: staticResult.reason, incomplete: false, behaviors: [...analysis.behaviors] }
+  const projection = redactShellCommandProjection(raw)
+  if (projection.incomplete) return { verdict: "block", reason: "incomplete redacted projection: the reviewer cannot see the exact command that runs", incomplete: true, behaviors: [...analysis.behaviors] }
+  return { verdict: "review", reason: "", incomplete: false, behaviors: [...analysis.behaviors] }
+}
+
+// Full reviewer request for one command with empty conversation context and
+// real git/project-doc context for directory, using the same redaction
+// projection the permission hooks feed to the reviewer.
+export async function buildStandaloneReviewRequest(command: string, directory: string): Promise<string> {
+  const raw = command.trim()
+  const analysis = analyzeCommand(raw)
+  const [git, projectDoc] = await Promise.all([getGitContext(directory), getProjectDoc(directory)])
+  const context: ReviewContext = { firstUser: null, recentUser: [], recentAssistant: [], recentCommands: [], ...git, projectDoc }
+  return buildReviewRequest(redactShellCommandProjection(raw).text, "shell", directory, context, analysis)
 }
 
 function encodeContext(value: string): string { return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026") }

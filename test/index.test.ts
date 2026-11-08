@@ -1226,7 +1226,7 @@ describe("pre-execution review", () => {
     },
   )
 
-  test("preserves a non-escapable backslash inside a double-quoted path", async () => {
+  test("sends a deterministic double-quoted backslash path to the reviewer", async () => {
     const base = await mkdtemp(join(tmpdir(), "auto-mode-backslash-path-"))
     const project = join(base, "project")
     const external = join(base, "external")
@@ -1237,13 +1237,13 @@ describe("pre-execution review", () => {
     await symlink(external, join(project, linkName))
 
     try {
-      const { hooks, state } = await makeHooks("ALLOW: reviewer must not be reached", [], project)
+      const { hooks, state } = await makeHooks("ALLOW: test inspects canonical path", [], project)
 
-      await expect(executeBefore(hooks, "bash", { command: `cat "${linkName}/script"` })).rejects.toThrow(
-        "cannot safely review incomplete bash arguments",
-      )
+      await executeBefore(hooks, "bash", { command: `cat "${linkName}/script"` })
 
-      expect(state.promptCalls).toBe(0)
+      expect(state.promptCalls).toBe(1)
+      expect(state.reviewerRequests[0]).toContain(join(external, "script"))
+      expect(state.reviewerRequests[0]).toContain("canonical target is outside the project")
     } finally {
       await rm(base, { recursive: true, force: true })
     }
