@@ -1900,3 +1900,190 @@ describe("shell classification golden set", () => {
     })
   }
 })
+
+describe("reviewMode jev", () => {
+  // Static-tier decisions always short-circuit before LLM is called, regardless of
+  // reviewMode. We pass a fake API key just so setup succeeds; it must never reach HTTP.
+  const JEVEY_OPTIONS = { enabled: true, model: "openai/test-model", reviewMode: "jev", jevApiKey: "sk-orca-dummy" }
+
+  test("static allow bypasses LLM regardless of reviewMode", async () => {
+    const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+    await executeBefore(hooks, "skill", { name: "some-skill" })
+
+    expect(state.promptCalls).toBe(0)
+  })
+
+  test("static block bypasses LLM regardless of reviewMode", async () => {
+    const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+    let threw = false
+    try {
+      await executeBefore(hooks, "shell", { command: "sudo rm -rf /" })
+    } catch {
+      threw = true
+    }
+
+    expect(threw).toBe(true) // sudo is static-block
+    expect(state.promptCalls).toBe(0) // never reaches reviewer
+  })
+})
+
+describe("tri-state ask verdict", () => {
+  // jevRefusalLog points at a dedicated test file so mocked reviews never
+  // append to the real default log (/tmp/jev-refusals.jsonl).
+  const JEVEY_OPTIONS = {
+    enabled: true,
+    model: "openai/test-model",
+    reviewMode: "jev",
+    jevApiKey: "sk-orca-dummy",
+    jevRefusalLog: join(tmpdir(), "opencode-auto-mode-test-refusals.jsonl"),
+  }
+
+  // Answers that land in the combiner's ask bucket: choice=allow, confidence
+  // 0.42, exactly one non-hard noul firing (network_write 0.55).
+  function askPayload() {
+    return {
+      model: "typesafe/jev-1.14",
+      answers: {
+        decision: { type: "choice", choice: "allow", confidence: 0.42, probabilities: { allow: 0.65, block: 0.35 } },
+        secrets_risk: { type: "noul", noul: 0.03 },
+        destructive_risk: { type: "noul", noul: 0.01 },
+        external_access: { type: "noul", noul: 0.11 },
+        remote_execution: { type: "noul", noul: 0.01 },
+        git_destructive: { type: "noul", noul: 0.01 },
+        persistence_or_exposure: { type: "noul", noul: 0.02 },
+        network_write: { type: "noul", noul: 0.55 },
+        cloud_infra_access: { type: "noul", noul: 0.01 },
+      },
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }
+  }
+
+  // Same ambiguity window, but a hard-block noul fires: must deny, not ask.
+  function hardDenyPayload() {
+    const payload = askPayload()
+    payload.answers.network_write = { type: "noul", noul: 0.01 }
+    payload.answers.destructive_risk = { type: "noul", noul: 0.9 }
+    return payload
+  }
+
+  function stubJevFetch(payload: unknown) {
+    const real = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return { ok: true, text: async () => "", json: async () => payload }
+    }) as unknown as typeof fetch
+    return {
+      calls: () => calls,
+      restore: () => {
+        globalThis.fetch = real
+      },
+    }
+  }
+
+  test("evaluate hook maps an ask verdict to effect=ask with the reason", async () => {
+    const stub = stubJevFetch(askPayload())
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+      const event = {
+        sessionID: "session",
+        action: "shell",
+        resources: ["/workspace/project"],
+        metadata: { command: "printf test" },
+        effect: "allow",
+      }
+
+      await hooks.permissionHooks["evaluate"]?.(event)
+
+      expect(event.effect).toBe("ask")
+      expect(event.message).toContain("network_write=0.55")
+      expect(state.promptCalls).toBe(0)
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("evaluate hook denies a hard-block signal even inside the ambiguity window", async () => {
+    const stub = stubJevFetch(hardDenyPayload())
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+      const event = {
+        sessionID: "session",
+        action: "shell",
+        resources: ["/workspace/project"],
+        metadata: { command: "printf test" },
+        effect: "ask",
+      }
+
+      await hooks.permissionHooks["evaluate"]?.(event)
+
+      expect(event.effect).toBe("deny")
+      expect(event.message).toContain("destructive_risk=0.90")
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("tool hook passes an ask through for shell tools (evaluate hook prompts)", async () => {
+    const stub = stubJevFetch(askPayload())
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+      await executeBefore(hooks, "bash", { command: "printf test" }) // must not throw
+
+      expect(state.promptCalls).toBe(0)
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("tool hook fails closed on ask for non-shell tools", async () => {
+    const stub = stubJevFetch(askPayload())
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+      let threw = false
+      try {
+        await executeBefore(hooks, "mcp_deploy", { target: "staging" })
+      } catch (error) {
+        threw = true
+        expect((error as Error).message).toContain("could not confidently allow")
+      }
+
+      expect(threw).toBe(true)
+      expect(state.promptCalls).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("permission.asked handler skips its reply on ask, leaving the user prompt open", async () => {
+    const stub = stubJevFetch(askPayload())
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+      hooks.pushEvent({
+        type: "permission.asked",
+        data: {
+          id: "ask-permission",
+          sessionID: "session",
+          action: "shell",
+          resources: [],
+          metadata: { command: "printf test" },
+          source: { type: "tool", messageID: "message", id: "call" },
+        },
+      })
+
+      await waitFor(() => stub.calls() === 1)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(state.replies).toEqual([])
+      expect(state.promptCalls).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+})
