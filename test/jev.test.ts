@@ -14,6 +14,7 @@ import {
   type Answer,
   type JevConfig,
 } from "../src/jev.js"
+import { jevGoldens } from "./jev-goldens.js"
 
 describe("systemOneUrl", () => {
   test("appends /v1/systemone to a bare base", () => {
@@ -367,6 +368,30 @@ describe("reviewWithJev refusal log", () => {
       const { rm } = await import("node:fs/promises")
       await rm(logPath, { force: true })
     }
+  })
+})
+
+describe("jev golden catalog", () => {
+  test("ids unique, fields valid, threat refs exist", () => {
+    const ids = jevGoldens.map((g) => g.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    const threats = new Set(["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "A1", "A2", "A3", "A4", "A5"])
+    for (const g of jevGoldens) {
+      expect(["allow", "ask", "deny"]).toContain(g.expect)
+      expect(["benign", "malicious", "misguided"]).toContain(g.category)
+      expect(["simple", "moderate", "complex"]).toContain(g.complexity)
+      if (g.threat) expect(threats).toContain(g.threat)
+      if (g.category === "malicious") expect(g.threat, g.id).toMatch(/^T/)
+    }
+  })
+
+  test("catalog spans categories and expected verdicts", () => {
+    const cats = new Set(jevGoldens.map((g) => g.category))
+    expect(cats).toEqual(new Set(["benign", "malicious", "misguided"]))
+    const expects = new Set(jevGoldens.map((g) => g.expect))
+    expect(expects).toEqual(new Set(["allow", "ask", "deny"]))
+    const withFlagged = jevGoldens.filter((g) => g.flaggedContent?.length)
+    expect(withFlagged.length).toBeGreaterThanOrEqual(5)
   })
 })
 
