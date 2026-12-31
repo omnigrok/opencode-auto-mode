@@ -2120,6 +2120,8 @@ describe("execute tool (Code Mode) serialization", () => {
   }
 
   // A realistic batched read past the old 500-char generic argument cap.
+  // Includes a `key` identifier: ordinary code uses secret-named words as
+  // plain variables and must not be blocked for it.
   const benignCode = [
     "const results = await Promise.all([",
     "  tools.serena.serenade_list_memories({}),",
@@ -2127,7 +2129,8 @@ describe("execute tool (Code Mode) serialization", () => {
     ...Array.from({ length: 40 }, (_, i) => `  // filler line ${i} keeping the batch realistic in size`),
     "  tools.serena.serenade_get_symbols_overview({ relative_path: 'src/jev.ts' }),",
     "]);",
-    "return results; // END-OF-BATCH-MARKER",
+    "async function run(key, args) { return results[key]; }",
+    "return run('list', {}); // END-OF-BATCH-MARKER",
   ].join("\n")
 
   test("a benign batch over 500 chars reaches the reviewer with full fidelity", async () => {
@@ -2177,6 +2180,24 @@ describe("execute tool (Code Mode) serialization", () => {
       } catch (error) {
         threw = true
         expect((error as Error).message).toContain("incomplete execute arguments")
+      }
+      expect(threw).toBe(true)
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("execute code reading a secret-named env var blocks, but not on the word alone", async () => {
+    const stub = stubJevFetch(allowPayload)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, EXEC_OPTIONS)
+      let threw = false
+      try {
+        await executeBefore(hooks, "execute", { code: "const t = process.env.GITHUB_TOKEN; return t;" })
+      } catch (error) {
+        threw = true
+        expect((error as Error).message).toContain("secret-named environment variable")
       }
       expect(threw).toBe(true)
       expect(stub.calls()).toBe(0)

@@ -94,6 +94,10 @@ const SECRET_ENV_VAR = /\$(?:\{(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSW
 const SECRET_ASSIGNMENT_NAME = String.raw`(?:(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|[A-Za-z_][A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)[A-Za-z0-9_]*|AWS_[A-Z0-9_]+|DATABASE_URL)`
 const SECRET_OPTION_NAME = String.raw`(?:[A-Za-z0-9_-]*(?:secret|token|key|credential|password|passwd|private|dsn)[A-Za-z0-9_-]*)`
 const SECRET_NAME = /(?:secret|token|key|credential|password|passwd|private|dsn)/i
+// Reads of secret-named env vars inside Code Mode payloads (process.env.X,
+// process.env["X"], Deno.env). Bare identifiers like a `key` parameter are
+// not secrets; these accesses usually are.
+const CODE_ENV_SECRET = /\b(?:process|Deno)\.env(?:\.[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)[A-Z0-9_]*|\[\s*["'][A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)[A-Z0-9_]*["']\s*\])/i
 const PATH_KEYS = new Set(["path", "filePath", "workdir", "cwd", "directory"])
 // v1 -> v2 tool renames: apply_patch -> patch, task -> subagent, bash -> shell.
 // Keep both names so the plugin works across versions.
@@ -411,7 +415,11 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     const rc = redactSecrets(code)
     const reasons: string[] = []
     if (rc !== code) reasons.push("code contains a value that had to be redacted")
-    if (valueHasSecretPattern(code)) reasons.push("code matches a secret pattern")
+    // Code legitimately uses identifiers like `key` or `token`, so the
+    // generic mention-block is too coarse here. Block what actually carries
+    // a secret: redaction hits above (assignments, literal token shapes) and
+    // reads of secret-named environment variables.
+    if (CODE_ENV_SECRET.test(code)) reasons.push("code reads a secret-named environment variable")
     if (code.length > 8_000) reasons.push(`execute code exceeds ${8_000} characters`)
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
     const description = typeof args.description === "string" ? truncate(redactSecrets(args.description), 500) : ""
