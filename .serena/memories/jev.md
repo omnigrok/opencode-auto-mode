@@ -24,6 +24,7 @@ user_recent_messages, assistant_intent, recent_tool_calls (with per-call outcome
 - Subagent prompts serialized for review (truncated 8k, redacted, fail-closed on secret shapes; 3eb41f7) — before that every subagent call was blind-blocked.
 - Reviewer errors name endpoint + model; catalog fails fast (b6d9132).
 - Restart discipline: the live plugin runs code loaded at server start; user restarts opencode between changes (full quit-and-reopen if a restart didn't take — the pre-fix serializer error string is how we detected a stale load once).
+- Live forensics (2026-12-31 push, post-session-2): ask-tier shell calls can be double-reviewed — tool hook (serialized operation) + permission evaluate hook (raw command) ~2s apart; pendingAsks map miss suspected (event.source?.id keying). Verdicts agreed in the observed case, but 2x latency/model cost + theoretical divergence (two independent samples decide). Investigate with HOOK_TRACE_ENABLED (mapHit trace already in the eval path).
 
 ## E2E and verification
 - Headless: `opencode run --auto` (fresh process = current code; without --auto, ask-state permissions are rejected in non-interactive runs).
