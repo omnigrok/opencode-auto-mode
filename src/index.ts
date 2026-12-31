@@ -48,8 +48,11 @@ const SERVICE = "auto-reviewer"
 const REVIEWER_AGENT = "auto-reviewer"
 const HOOK_TRACE_PATH = "/tmp/jev-hooktrace.jsonl"
 
-// Temporary diagnostic: record which instance handled which stage of a call.
+// Diagnostic: record which instance handled which stage of a call.
+// Off unless OPENCODE_AUTO_REVIEWER_HOOK_TRACE is set.
+const HOOK_TRACE_ENABLED = process.env["OPENCODE_AUTO_REVIEWER_HOOK_TRACE"] === "1"
 async function trace(stage: string, data: Record<string, unknown>) {
+  if (!HOOK_TRACE_ENABLED) return
   try {
     await appendFile(HOOK_TRACE_PATH, JSON.stringify({ at: new Date().toISOString(), stage, ...data }) + "\n")
   } catch {
