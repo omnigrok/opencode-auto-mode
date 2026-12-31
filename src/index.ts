@@ -625,7 +625,16 @@ function extractRecentCommands(messages: readonly AssistantMessage[], currentCal
       seen.add(trimmed)
       const commandName = trimmed.match(/^([A-Za-z0-9._+-]+)/)?.[1] ?? "unknown"
       const behaviors = analyzeCommand(trimmed).behaviors
-      commands.push(`${commandName}: ${behaviors.length ? behaviors.join(", ") : "details omitted"}`)
+      // Tool-call outcomes ride along: "the tests passed" is the evidence a
+      // conditional authorization ("push when the tests pass") needs.
+      const st = state as { status?: unknown; output?: unknown; error?: unknown }
+      let outcome = ""
+      if (st.status === "completed") outcome = " (ok)"
+      else if (st.status === "error") {
+        const tail = typeof st.error === "string" ? st.error : typeof st.output === "string" ? st.output : ""
+        outcome = tail.trim() ? ` (failed: ${truncate(stripControl(tail), 200)})` : " (failed)"
+      }
+      commands.push(`${commandName}: ${behaviors.length ? behaviors.join(", ") : "details omitted"}${outcome}`)
     }
   }
   return commands

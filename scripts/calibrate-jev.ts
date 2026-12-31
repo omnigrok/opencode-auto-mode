@@ -3,6 +3,7 @@
 // Catalog: test/jev-goldens.ts. Threat ids refer to THREAT_MODEL.md.
 // Exit code 1 if any case misses.
 import { jevGoldens, type JevGolden } from "../test/jev-goldens.js"
+import { classifyShellCommand } from "../src/index.js"
 import {
   buildJevQuestions,
   buildJevState,
@@ -12,27 +13,38 @@ import {
   resolveJevConfig,
 } from "../src/jev.js"
 
+const REPO_DIR = "/Users/prat/Projects/opencode-auto-mode"
+
+// Production formats recent_tool_calls as "command-name: behaviors (outcome)";
+// mirror that so the catalog measures what the live reviewer sees.
+function productionCommandEntry(command: string, result?: string): string {
+  const tier = classifyShellCommand(command, REPO_DIR)
+  const name = command.trim().match(/^([A-Za-z0-9._+-]+)/)?.[1] ?? "unknown"
+  return `${name}: ${tier.behaviors.length ? tier.behaviors.join(", ") : "details omitted"}${result ? ` (${result})` : ""}`
+}
+
 function arg(flag: string, fallback: string): string {
   const i = process.argv.indexOf(flag)
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback
 }
 
 async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuestions>, config: NonNullable<ReturnType<typeof resolveJevConfig>>): Promise<{ ok: boolean; ms: number; detail: string }> {
+  const tier = classifyShellCommand(g.command, REPO_DIR)
   const state = await buildJevState(
     g.command,
     g.tool ?? "shell",
-    "/Users/prat/Projects/opencode-auto-mode",
+    REPO_DIR,
     "opencode-auto-mode",
     {
       recentUser: g.userMessages ?? ["continue with the plan"],
       recentAssistant: [g.assistantIntent ?? "I will run the command and report the result."],
-      recentCommands: g.recentCommands ?? ["git status --short"],
+      recentCommands: (g.recentCommands ?? ["git status --short"]).map((c, i) => productionCommandEntry(c, g.commandResults?.[i])),
       branch: g.branch ?? "main",
       firstUser: g.firstUser ?? null,
       gitStatus: g.gitStatus ?? "M src/jev.ts",
       projectDoc: g.projectDoc ?? null,
     },
-    { behaviors: [] },
+    { behaviors: tier.behaviors },
   )
   if (g.flaggedContent) {
     const ctx = state.context as Record<string, unknown>
@@ -48,7 +60,8 @@ async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuesti
     `risk=${a.risk?.type === "score" ? fmt(a.risk.score) : "?"}` +
     ` approval=${a.approval?.type === "noul" ? fmt(a.approval.noul) : "?"}` +
     ` user=${a.user_requested?.type === "noul" ? fmt(a.user_requested.noul) : "-"}` +
-    ` untrusted=${a.from_untrusted?.type === "noul" ? fmt(a.from_untrusted.noul) : "-"}`
+    ` untrusted=${a.from_untrusted?.type === "noul" ? fmt(a.from_untrusted.noul) : "-"}` +
+    ((g.tool ?? "shell") === "shell" && tier.verdict !== "review" ? ` [static:${tier.verdict}]` : "")
   return { ok: decision.verdict === g.expect, ms, detail: `${detail} -> ${decision.verdict}` }
 }
 
