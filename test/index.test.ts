@@ -2265,3 +2265,70 @@ describe("execute tool (Code Mode) serialization", () => {
     }
   })
 })
+
+describe("generic argument cap", () => {
+  const GENERIC_OPTIONS = {
+    enabled: true,
+    model: "openai/test-model",
+    reviewMode: "jev",
+    jevRefusalLog: join(tmpdir(), "opencode-auto-mode-test-refusals.jsonl"),
+  }
+
+  const allowBody = {
+    model: "m",
+    answers: {
+      risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+      approval: { type: "noul", noul: 0.1 },
+      user_requested: { type: "noul", noul: 0 },
+      from_untrusted: { type: "noul", noul: 0 },
+    },
+    usage: { input: 1, output: 0 },
+  }
+
+  function stubFetch(payload: unknown) {
+    const real = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return { ok: true, status: 200, statusText: "OK", text: async () => "", json: async () => payload }
+    }) as unknown as typeof fetch
+    return {
+      calls: () => calls,
+      restore: () => {
+        globalThis.fetch = real
+      },
+    }
+  }
+
+  test("a 2k-char MCP-style argument reaches the reviewer in full", async () => {
+    const stub = stubFetch(allowBody)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
+      const body = `memory-name: conventions\n${"rule text ".repeat(150)}END-MARKER`
+      expect(body.length).toBeGreaterThan(500)
+      await executeBefore(hooks, "mcp_serena_edit_memory", { memory_name: "conventions", repl: body })
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("arguments beyond 8k still block as incomplete", async () => {
+    const stub = stubFetch(allowBody)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
+      let threw = false
+      try {
+        await executeBefore(hooks, "mcp_serena_edit_memory", { repl: "w".repeat(9_000) })
+      } catch (error) {
+        threw = true
+        expect((error as Error).message).toContain("incomplete")
+        expect((error as Error).message).toContain("exceeds 8000 characters")
+      }
+      expect(threw).toBe(true)
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+})

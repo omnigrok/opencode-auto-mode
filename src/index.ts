@@ -460,8 +460,8 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
       const r = redactSecrets(value)
       if (r !== value) { reasons.push(`${key || "argument"} contains a value that had to be redacted`); return `[redacted ${value.length} characters; invocation must be blocked]` }
       if (valueHasSecretPattern(value)) { reasons.push(`${key || "argument"} matches a secret pattern`); return `[redacted ${value.length} characters; invocation must be blocked]` }
-      if (value.length > 500) reasons.push(`${key || "argument"} exceeds 500 characters`)
-      return truncate(r, 500)
+      if (value.length > 8_000) reasons.push(`${key || "argument"} exceeds 8000 characters`)
+      return truncate(r, 8_000)
     }
     if (Array.isArray(value)) {
       if (value.length > 20) reasons.push(`${key || "argument"} has more than 20 items`)
