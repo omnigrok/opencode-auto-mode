@@ -1074,6 +1074,7 @@ describe("pre-execution review", () => {
       ["type keyword value", frag("(ke", "y: string)")],
       ["hyphenated prose", frag("2k-to", "ken joint prompt diluted the scale")],
       ["single-dash flag in prose", frag("-to", "ken value in prose")],
+      ["bare double-dash flag (no value)", frag("--to", "ken")],
     ])("passes benign shape: %s", async (_name, content) => {
       const { hooks, state } = await makeHooks("ALLOW: benign redaction shape")
       await executeBefore(hooks, "edit", { path: "/workspace/project/x.ts", oldString: "placeholder", newString: content })
