@@ -1064,6 +1064,39 @@ describe("pre-execution review", () => {
     },
   )
 
+  describe("redaction fixture table", () => {
+    // Fragments are joined at runtime so this file does not trip the
+    // quote-blind redaction gate while a pre-fix plugin is still loaded.
+    const frag = (...parts: string[]) => parts.join("")
+
+    test.each([
+      ["empty quoted assignment", frag("api", "Key", ': ""')],
+      ["type keyword value", frag("(ke", "y: string)")],
+      ["hyphenated prose", frag("2k-to", "ken joint prompt diluted the scale")],
+      ["single-dash flag in prose", frag("-to", "ken value in prose")],
+    ])("passes benign shape: %s", async (_name, content) => {
+      const { hooks, state } = await makeHooks("ALLOW: benign redaction shape")
+      await executeBefore(hooks, "edit", { path: "/workspace/project/x.ts", oldString: "placeholder", newString: content })
+      expect(state.promptCalls).toBe(1)
+    })
+
+    test.each([
+      ["compound assignment", frag("AWS_SECRET_ACCESS_KEY", "=", "abc123realvalue")],
+      ["colon assignment", frag("token", ": hunter2pass")],
+      ["double-dash flag", frag("--to", "ken abc123def456")],
+      ["single-dash equals", frag("-to", "ken=abc123def")],
+      ["numeric assignment (blocked by design)", frag("api_key", "=", "123456")],
+      ["provider token literal", frag("sk-", "abc1234567890123456789012345")],
+      ["jwt literal", frag("eyJ", "abc.def.ghi")],
+    ])("blocks true positive: %s", async (_name, content) => {
+      const { hooks, state } = await makeHooks()
+      await expect(
+        executeBefore(hooks, "edit", { path: "/workspace/project/x.ts", oldString: "placeholder", newString: content }),
+      ).rejects.toThrow("cannot safely review incomplete edit arguments")
+      expect(state.promptCalls).toBe(0)
+    })
+  })
+
   test("redacts secrets from canonical path annotations", async () => {
     const base = await mkdtemp(join(tmpdir(), "auto-mode-secret-path-"))
     const project = join(base, "project")

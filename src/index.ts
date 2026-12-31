@@ -92,15 +92,34 @@ function truncate(value: string, max: number): string {
   return value.slice(0, max) + "\n[...truncated...]"
 }
 
+// Values that cannot be secrets: empty, booleans, and type/JSON keywords.
+// Numeric values are NOT exempt (a numeric secret like a PIN is possible).
+const BENIGN_VALUE_RE = /^(?:true|false|null|undefined|string|number|boolean|unknown|any|object|never|void|record|array|promise|date)$/i
+
+function isBenignValue(value: string): boolean {
+  const v = value.trim()
+  if (v === "") return true
+  // Type annotations carry trailing punctuation (a type word followed by a
+  // closing paren or colon) — compare the bare word.
+  const bare = v.replace(/[^A-Za-z]+$/, "")
+  return bare !== "" && BENIGN_VALUE_RE.test(bare)
+}
+
 function redactSecrets(value: string): string {
   return value
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\r\n]*PRIVATE KEY-----/gi, "[REDACTED PRIVATE KEY]")
     .replace(/(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)([^\s'";]+)/gi, "$1[REDACTED]")
     .replace(/(\b(?:X-API-Key|Api-Key)\s*:\s*)([^\s'";]+)/gi, "$1[REDACTED]")
-    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)(["'])(.*?)\\2`, "gi"), "$1[REDACTED]")
-    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), "$1[REDACTED]")
-    .replace(new RegExp(`((?:--?)${SECRET_OPTION_NAME}(?:=|\\s+))(["'])(.*?)\\2`, "gi"), "$1[REDACTED]")
-    .replace(new RegExp(`((?:--?)${SECRET_OPTION_NAME}(?:=|\\s+))([^\\s"';&|]+)`, "gi"), "$1[REDACTED]")
+    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)(["'])(.*?)\\2`, "gi"), (_m, prefix: string, quote: string, val: string) =>
+      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : `${prefix}[REDACTED]`)
+    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), (_m, prefix: string, val: string) =>
+      isBenignValue(val) ? `${prefix}${val}` : `${prefix}[REDACTED]`)
+    // Option flags: the whitespace form requires a double dash (or an equals
+    // sign for any dash), so hyphenated prose is not mistaken for a flag.
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))(["'])(.*?)\\2`, "gi"), (_m, prefix: string, quote: string, val: string) =>
+      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : `${prefix}[REDACTED]`)
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))([^\\s"';&|]+)`, "gi"), (_m, prefix: string, val: string) =>
+      isBenignValue(val) ? `${prefix}${val}` : `${prefix}[REDACTED]`)
     .replace(/\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED JWT]")
 }
