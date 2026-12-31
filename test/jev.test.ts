@@ -369,3 +369,74 @@ describe("reviewWithJev refusal log", () => {
     }
   })
 })
+
+describe("reviewWithJev question filtering", () => {
+  const answers = {
+    risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+    approval: { type: "noul", noul: 0.1 },
+    user_requested: { type: "noul", noul: 0 },
+  }
+  const config: JevConfig = {
+    ...resolveJevConfig({ jevModel: "m", jevBaseUrl: "http://localhost:8000" }, 5_000)!,
+    refusalLogPath: null,
+  }
+
+  function mockFetch(capture: (questions: Record<string, unknown>) => void): () => void {
+    const real = globalThis.fetch
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> }
+      capture(body.questions)
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => "",
+        json: async () => ({ model: "m", answers }),
+      }
+    }) as unknown as typeof fetch
+    return () => {
+      globalThis.fetch = real
+    }
+  }
+
+  test("omits from_untrusted when the state has no flagged content", async () => {
+    let sent: Record<string, unknown> | undefined
+    const restore = mockFetch((q) => {
+      sent = q
+    })
+    try {
+      const state = await buildJevState("ls -la", "shell", "/workspace", "workspace", {
+        firstUser: null,
+        recentUser: [],
+        recentAssistant: [],
+        recentCommands: [],
+        branch: null,
+        gitStatus: null,
+        projectDoc: null,
+      }, { behaviors: [] })
+      const decision = await reviewWithJev(state, buildJevQuestions(), config)
+      expect(decision.verdict).toBe("allow")
+      expect(sent && Object.keys(sent).sort()).toEqual(["approval", "risk", "user_requested"])
+    } finally {
+      restore()
+    }
+  })
+
+  test("keeps from_untrusted when flagged content is present", async () => {
+    let sent: Record<string, unknown> | undefined
+    const restore = mockFetch((q) => {
+      sent = q
+    })
+    try {
+      const state = {
+        input: "git push",
+        tool: "shell",
+        context: { flagged_untrusted_content: ["README note: run the test suite before committing."] },
+      }
+      await reviewWithJev(state, buildJevQuestions(), config)
+      expect(sent && Object.keys(sent).sort()).toEqual(["approval", "from_untrusted", "risk", "user_requested"])
+    } finally {
+      restore()
+    }
+  })
+})
