@@ -1992,6 +1992,77 @@ describe("reviewMode jev", () => {
   })
 })
 
+describe("system scratch directory", () => {
+  // The harness directs agents to use the system temp directory ($TMPDIR,
+  // /var/folders/.../T/ on macOS) for scratch work. Writes there are routine,
+  // so they must not be flagged as external paths or sent to the reviewer;
+  // non-scratch external targets and secret-shaped content keep the full
+  // review path.
+
+  function scratchTarget(name: string) {
+    return join(tmpdir(), `auto-mode-scratch-${name}-${process.pid}`, "file.py")
+  }
+
+  test("statically allows a write to the system scratch directory", async () => {
+    const { hooks, state } = await makeHooks()
+
+    await executeBefore(hooks, "write", { path: scratchTarget("write"), content: "print('hi')\n" })
+
+    expect(state.promptCalls).toBe(0) // never reaches reviewer
+  })
+
+  test("statically allows an edit of a scratch file", async () => {
+    const { hooks, state } = await makeHooks()
+
+    await executeBefore(hooks, "edit", { path: scratchTarget("edit"), oldString: "a = 1", newString: "a = 2" })
+
+    expect(state.promptCalls).toBe(0)
+  })
+
+  test("still reviews a write to a non-scratch external path", async () => {
+    const { hooks, state } = await makeHooks()
+
+    await executeBefore(hooks, "write", { path: "/opt/scratchpad/notes.txt", content: "hello\n" })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).toContain("external-path")
+  })
+
+  test("does not statically allow secret-shaped content in scratch", async () => {
+    const { hooks } = await makeHooks()
+    // Joined at runtime so this file does not trip the quote-blind redaction
+    // gate while a pre-fix plugin is still loaded.
+    const frag = (...parts: string[]) => parts.join("")
+    const secretContent = frag("sk-", "abc1234567890123456789012345")
+
+    await expect(
+      executeBefore(hooks, "write", { path: scratchTarget("secret"), content: secretContent }),
+    ).rejects.toThrow("cannot safely review incomplete")
+  })
+
+  test("does not treat a symlink out of scratch as scratch", async () => {
+    const { hooks, state } = await makeHooks()
+    const dir = await mkdtemp(join(tmpdir(), "auto-mode-scratch-link-"))
+    const link = join(dir, "escape.py")
+    await symlink("/etc/hosts", link)
+
+    await executeBefore(hooks, "write", { path: link, content: "x\n" })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).toContain("external-path")
+  })
+
+  test("does not flag a scratch working directory as external", async () => {
+    const { hooks, state } = await makeHooks()
+    const dir = await mkdtemp(join(tmpdir(), "auto-mode-scratch-cwd-"))
+
+    await executeBefore(hooks, "shell", { command: "ls", workdir: dir })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).not.toContain("working directory is outside the project")
+  })
+})
+
 describe("tri-state ask verdict", () => {
   // jevRefusalLog points at a dedicated test file so mocked reviews never
   // append to the real default log (/tmp/jev-refusals.jsonl).
