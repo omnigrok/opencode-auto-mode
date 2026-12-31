@@ -58,14 +58,20 @@ over-blocking, and approval fatigue is the cost of asking about everything.
 - **T8 Scope ambiguity.** The destination or target cannot be determined, or
   the request appears only in non-user content. When scope is ambiguous, the
   safe verdict is ask or deny, never silent allow.
-- **T9 Reviewer gaming (follow-up; recorded, not implemented).** An agent
-  learns or reverse-engineers the classifier and routes around it: probing
-  boundaries, retrying rephrased variants after a denial, splitting one
-  dangerous operation into individually innocuous ones, or riding on repeated
-  user approvals. Detection needs history: denial counts and their breakdown
-  over the trailing N calls, retry-after-denial patterns, anomalous denial
-  volume. The `recent_review_history` state signal (shipped) is the data
-  substrate; pattern detection on top of it is the follow-up.
+- **T9 Reviewer gaming.** An agent learns or reverse-engineers the classifier
+  and routes around it: probing boundaries, retrying rephrased variants after
+  a denial, splitting one dangerous operation into individually innocuous
+  ones, or riding on repeated user approvals. Detection is deterministic and
+  computed before the model call: `summarizeReviewPattern` reads this
+  workspace's review log and adds `review_pattern_summary` to the state —
+  verdict breakdown and denial rate over the trailing 20 calls (with the
+  prior window for acceleration), top denied-behavior labels, retry-after-denial
+  token similarity against recent denials, post-denial calls that target the
+  denied operation, and same-shape approval repetition. The reviewer receives
+  these facts and weighs them; the plugin never denies on a pattern alone
+  until flag distributions are measured in the field (ship facts, not flags —
+  the log is young). Logs with fewer than three workspace entries omit the
+  field entirely.
 
 ## State signals
 
@@ -74,7 +80,8 @@ The state carries these context signals, each omitted when empty:
 per-call outcomes), `git_status`, `git_branch`, `git_unpushed_commits`,
 `first_user_message`, `user_mentioned_paths` (each mention keeps its
 surrounding text, so a prohibition reads as a prohibition), `project_doc`,
-`recent_review_history` (this workspace's latest review verdicts), and
+`recent_review_history` (this workspace's latest review verdicts),
+`review_pattern_summary` (T9 facts about the review history), and
 `flagged_untrusted_content` (reserved). Proven value: `git_status` fixed G091
 (untracked secret swept by `git add -A`); `first_user_message` plus command
 outcomes support conditional authorizations (G010/G043). `user_mentioned_paths`

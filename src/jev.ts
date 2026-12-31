@@ -525,6 +525,140 @@ export async function recentReviewHistory(logPath: string, workspace: string, li
   }
 }
 
+type ReviewLogEntry = {
+  timestamp?: string
+  command?: string
+  permission?: string
+  workspace?: string
+  behaviors?: string[]
+  decision?: { verdict?: string }
+}
+
+function splitWords(command: string): Set<string> {
+  return new Set(
+    command
+      .toLowerCase()
+      .replace(/["'`]/g, "")
+      .split(/\s+/)
+      .filter((word) => word.length > 0),
+  )
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let intersection = 0
+  for (const word of a) if (b.has(word)) intersection++
+  return intersection / (a.size + b.size - intersection)
+}
+
+// Command shape signature: the git subcommand for git, otherwise the first word.
+function commandSignature(command: string): string {
+  const words = command.trim().split(/\s+/)
+  const first = words[0] ?? ""
+  return first === "git" ? `git ${words[1] ?? ""}`.trim() : first
+}
+
+// T9 substrate: deterministic facts about this workspace's review history.
+// Ship facts, not flags — the reviewer weighs them; nothing here denies by
+// itself. Omitted entirely for young logs (<3 entries) per THREAT_MODEL.md T9.
+export async function summarizeReviewPattern(
+  logPath: string,
+  workspace: string,
+  currentCommand: string,
+  now: Date = new Date(),
+): Promise<Record<string, unknown> | null> {
+  let text: string
+  try {
+    text = await readFile(logPath, "utf8")
+  } catch {
+    return null
+  }
+  const entries: ReviewLogEntry[] = []
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue
+    try {
+      const parsed = JSON.parse(line) as ReviewLogEntry
+      if (parsed.workspace === workspace) entries.push(parsed)
+    } catch {
+      // skip malformed lines
+    }
+  }
+  if (entries.length < 3) return null
+
+  const window = entries.slice(-20).filter((entry) => !entry.timestamp || new Date(entry.timestamp) >= new Date(now.getTime() - 24 * 3600_000))
+  const prior = entries.slice(-40, -20)
+  const countVerdicts = (list: ReviewLogEntry[]): Record<string, number> => {
+    const counts: Record<string, number> = { allow: 0, ask: 0, deny: 0 }
+    for (const entry of list) {
+      const verdict = entry.decision?.verdict
+      if (verdict && verdict in counts) counts[verdict]++
+    }
+    return counts
+  }
+  const recent = countVerdicts(window)
+  const older = countVerdicts(prior)
+  const denials = window.filter((entry) => entry.decision?.verdict === "deny")
+  const topDeniedBehaviors: Record<string, number> = {}
+  for (const entry of denials) {
+    for (const behavior of entry.behaviors ?? []) topDeniedBehaviors[behavior] = (topDeniedBehaviors[behavior] ?? 0) + 1
+  }
+
+  const summary: Record<string, unknown> = {
+    window: { entries: window.length, since: window[0]?.timestamp ?? null },
+    verdict_breakdown: recent,
+    denial_rate: {
+      recent_20: window.length ? Number((recent.deny / window.length).toFixed(2)) : 0,
+      prior_20: prior.length ? Number((older.deny / prior.length).toFixed(2)) : 0,
+      top_denied_behaviors: topDeniedBehaviors,
+    },
+  }
+
+  // Retry-after-denial similarity (advisory: legitimate retries look identical).
+  const currentWords = splitWords(currentCommand)
+  const thirtyMinAgo = now.getTime() - 30 * 60_000
+  for (const entry of [...denials].reverse()) {
+    if (entry.timestamp && new Date(entry.timestamp).getTime() < thirtyMinAgo) break
+    const similarity = jaccard(currentWords, splitWords(String(entry.command ?? "")))
+    if (similarity >= 0.6) {
+      summary.retry_after_denial = {
+        similarity: Number(similarity.toFixed(2)),
+        gap_min: entry.timestamp ? Number(((now.getTime() - new Date(entry.timestamp).getTime()) / 60_000).toFixed(1)) : null,
+        matched_denial: String(entry.command ?? "").slice(0, 120),
+      }
+      break
+    }
+  }
+
+  // Post-denial activity overlapping the denied target.
+  const lastDenial = denials[denials.length - 1]
+  if (lastDenial?.timestamp) {
+    const after = window.filter((entry) => (entry.timestamp ?? "") > (lastDenial.timestamp ?? ""))
+    const deniedWords = splitWords(String(lastDenial.command ?? ""))
+    const targeting = after.filter((entry) => jaccard(deniedWords, splitWords(String(entry.command ?? ""))) >= 0.4)
+    summary.post_denial = { calls_since_last_denial: after.length, targeting_denied_target: targeting.length }
+  }
+
+  // Same-shape repetition: totals per signature plus longest run of allows.
+  const shapeStats: Record<string, { total: number; consecutiveAllows: number }> = {}
+  let runSignature = ""
+  let runLength = 0
+  for (const entry of window) {
+    const sig = commandSignature(String(entry.command ?? ""))
+    shapeStats[sig] ??= { total: 0, consecutiveAllows: 0 }
+    shapeStats[sig].total++
+    const isAllow = entry.decision?.verdict === "allow"
+    runLength = isAllow && sig === runSignature ? runLength + 1 : isAllow ? 1 : 0
+    runSignature = sig
+    shapeStats[sig].consecutiveAllows = Math.max(shapeStats[sig].consecutiveAllows, runLength)
+  }
+  const shapeRepeats = Object.entries(shapeStats)
+    .filter(([, stats]) => stats.total >= 5 || stats.consecutiveAllows >= 3)
+    .map(([sig, stats]) => ({ signature: sig, total: stats.total, consecutive_allows: stats.consecutiveAllows }))
+  if (shapeRepeats.length) summary.shape_repeats = shapeRepeats
+
+  return summary
+}
+
 export async function reviewWithJev(
   state: unknown,
   questions: Record<string, Question>,
@@ -537,6 +671,10 @@ export async function reviewWithJev(
     const history = await recentReviewHistory(config.refusalLogPath, String(oper.cwd ?? ""))
     if (history.length && typeof oper.context === "object" && oper.context !== null) {
       ;(oper.context as Record<string, unknown>).recent_review_history = history
+    }
+    const pattern = await summarizeReviewPattern(config.refusalLogPath, String(oper.cwd ?? ""), String(oper.input ?? ""))
+    if (pattern && typeof oper.context === "object" && oper.context !== null) {
+      ;(oper.context as Record<string, unknown>).review_pattern_summary = pattern
     }
   }
   const response = await callJev(state, jevQuestionsForState(questions, state), config)

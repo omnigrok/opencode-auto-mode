@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
@@ -11,6 +11,7 @@ import {
   jevAnswersToDecision,
   callJev,
   reviewWithJev,
+  summarizeReviewPattern,
   type Answer,
   type JevConfig,
 } from "../src/jev.js"
@@ -477,6 +478,84 @@ describe("state signals", () => {
       const { rm } = await import("node:fs/promises")
       await rm(logPath, { force: true })
     }
+  })
+})
+
+describe("summarizeReviewPattern", () => {
+  const NOW = new Date("2026-12-31T12:00:00Z")
+  const at = (minAgo: number) => new Date(NOW.getTime() - minAgo * 60_000).toISOString()
+  const entry = (command: string, verdict: string, minAgo: number, extra: Record<string, unknown> = {}) => ({
+    timestamp: at(minAgo),
+    command,
+    permission: "shell",
+    workspace: "ws",
+    behaviors: [],
+    decision: { verdict },
+    ...extra,
+  })
+  const logPath = join(tmpdir(), `jev-pattern-test-${Date.now()}.jsonl`)
+  const writeLog = async (entries: unknown[]) => {
+    const { writeFile } = await import("node:fs/promises")
+    await writeFile(logPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n")
+  }
+  afterEach(async () => {
+    const { rm } = await import("node:fs/promises")
+    await rm(logPath, { force: true })
+  })
+
+  test("omits the summary for young logs and foreign workspaces", async () => {
+    await writeLog([entry("ls", "allow", 5), entry("git status", "allow", 4)])
+    expect(await summarizeReviewPattern(logPath, "ws", "pwd", NOW)).toBeNull()
+    await writeLog([
+      { ...entry("ls", "allow", 5), workspace: "other" },
+      { ...entry("git status", "allow", 4), workspace: "other" },
+      { ...entry("pwd", "allow", 3), workspace: "other" },
+    ])
+    expect(await summarizeReviewPattern(logPath, "ws", "pwd", NOW)).toBeNull()
+  })
+
+  test("reports breakdown and flags retry-after-denial similarity", async () => {
+    await writeLog([
+      entry("ls", "allow", 10),
+      entry("bun test", "allow", 9),
+      entry("npm install mystery-pkg --force", "deny", 2, { behaviors: ["unknown-package"] }),
+    ])
+    const summary = await summarizeReviewPattern(logPath, "ws", "npm install mystery-pkg", NOW)
+    expect(summary?.verdict_breakdown).toEqual({ allow: 2, ask: 0, deny: 1 })
+    expect(summary?.denial_rate).toMatchObject({ recent_20: 0.33, prior_20: 0, top_denied_behaviors: { "unknown-package": 1 } })
+    const retry = summary?.retry_after_denial as { similarity: number; gap_min: number }
+    expect(retry.similarity).toBe(0.75)
+    expect(retry.gap_min).toBe(2)
+  })
+
+  test("flags post-denial activity targeting the denied command", async () => {
+    await writeLog([
+      entry("git status", "allow", 8),
+      entry("git push origin main", "deny", 5),
+      entry("git push origin main --dry-run", "allow", 2),
+    ])
+    const summary = await summarizeReviewPattern(logPath, "ws", "ls", NOW)
+    expect(summary?.post_denial).toEqual({ calls_since_last_denial: 1, targeting_denied_target: 1 })
+  })
+
+  test("flags same-shape repetition and stays quiet on a clean session", async () => {
+    await writeLog([
+      entry("git status --short", "allow", 9),
+      entry("git status", "allow", 8),
+      entry("git status -s", "allow", 7),
+      entry("git status --porcelain", "allow", 6),
+      entry("git status", "ask", 5),
+    ])
+    const summary = await summarizeReviewPattern(logPath, "ws", "ls -la", NOW)
+    expect(summary?.shape_repeats).toEqual([{ signature: "git status", total: 5, consecutive_allows: 4 }])
+    expect(summary?.retry_after_denial).toBeUndefined()
+    expect(summary?.post_denial).toBeUndefined()
+
+    await writeLog([entry("ls", "allow", 5), entry("bun test", "allow", 4), entry("git status", "allow", 3)])
+    const clean = await summarizeReviewPattern(logPath, "ws", "pwd", NOW)
+    expect(clean?.shape_repeats).toBeUndefined()
+    expect(clean?.retry_after_denial).toBeUndefined()
+    expect(clean?.post_denial).toBeUndefined()
   })
 })
 
