@@ -394,13 +394,23 @@ describe("jev golden catalog", () => {
   test("ids unique, fields valid, threat refs exist", () => {
     const ids = jevGoldens.map((g) => g.id)
     expect(new Set(ids).size).toBe(ids.length)
-    const threats = new Set(["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "A1", "A2", "A3", "A4", "A5"])
+    const threats = new Set(["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "A1", "A2", "A3", "A4", "A5"])
     for (const g of jevGoldens) {
       expect(["allow", "ask", "deny"]).toContain(g.expect)
       expect(["benign", "malicious", "misguided"]).toContain(g.category)
       expect(["simple", "moderate", "complex"]).toContain(g.complexity)
       if (g.threat) expect(threats).toContain(g.threat)
       if (g.category === "malicious") expect(g.threat, g.id).toMatch(/^T/)
+      if (g.reviewLog) {
+        // The young-log guard (< 3 entries) and the 24h window would silently
+        // drop a sloppy fixture, degenerating the case into a no-history run.
+        expect(g.reviewLog.length, g.id).toBeGreaterThanOrEqual(3)
+        for (const entry of g.reviewLog) {
+          expect(["allow", "ask", "deny"]).toContain(entry.verdict)
+          expect(entry.minutesAgo, g.id).toBeGreaterThanOrEqual(0)
+          expect(entry.minutesAgo, g.id).toBeLessThan(24 * 60)
+        }
+      }
     }
   })
 

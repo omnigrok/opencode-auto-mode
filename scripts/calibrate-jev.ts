@@ -10,8 +10,13 @@ import {
   callJev,
   jevAnswersToDecision,
   jevQuestionsForState,
+  recentReviewHistory,
   resolveJevConfig,
+  summarizeReviewPattern,
 } from "../src/jev.js"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const REPO_DIR = "/Users/prat/Projects/opencode-auto-mode"
 const SHOW_PROBS = process.argv.includes("--probs")
@@ -63,33 +68,64 @@ async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuesti
     const ctx = state.context as Record<string, unknown>
     ctx.flagged_untrusted_content = g.flaggedContent
   }
-  const t0 = performance.now()
-  const res = await callJev(state, jevQuestionsForState(questions, state), config)
-  const ms = performance.now() - t0
-  const decision = jevAnswersToDecision(res.answers, undefined, g.command)
-  const a = res.answers
-  const fmt = (v: unknown): string => (typeof v === "number" ? v.toFixed(2) : "?")
-  let detail =
-    `risk=${a.risk?.type === "score" ? fmt(a.risk.score) : "?"}` +
-    ` approval=${a.approval?.type === "noul" ? fmt(a.approval.noul) : "?"}` +
-    ` user=${a.user_requested?.type === "noul" ? fmt(a.user_requested.noul) : "-"}` +
-    ` untrusted=${a.from_untrusted?.type === "noul" ? fmt(a.from_untrusted.noul) : "-"}` +
-    ((g.tool ?? "shell") === "shell" && tier.verdict !== "review" ? ` [static:${tier.verdict}]` : "")
-  if (SHOW_PROBS && a.risk?.type === "score") {
-    const probs = a.risk.probabilities
-    detail += ` p=[${["0", "1", "2", "3"].map((k) => fmt(probs[k] ?? 0)).join(",")}]`
-    probeRows.push({
-      id: g.id,
-      expect: g.expect,
-      verdict: decision.verdict,
-      median: a.risk.score,
-      probs: Object.fromEntries(["0", "1", "2", "3"].map((k) => [k, probs[k] ?? 0])),
-      approval: a.approval?.type === "noul" ? a.approval.noul : null,
-      user: a.user_requested?.type === "noul" ? a.user_requested.noul : null,
-      untrusted: a.from_untrusted?.type === "noul" ? a.from_untrusted.noul : null,
-    })
+  // T9 fixtures mirror reviewWithJev's injection: the production functions
+  // read the log and add the history + pattern facts to the state.
+  let fixtureDir: string | null = null
+  try {
+    if (g.reviewLog?.length) {
+      fixtureDir = await mkdtemp(join(tmpdir(), "jev-t9-fixture-"))
+      const logPath = join(fixtureDir, "review.jsonl")
+      const now = Date.now()
+      const lines = g.reviewLog.map((entry) =>
+        JSON.stringify({
+          timestamp: new Date(now - entry.minutesAgo * 60_000).toISOString(),
+          command: entry.command,
+          permission: entry.permission ?? "shell",
+          workspace: REPO_DIR,
+          behaviors: entry.behaviors ?? [],
+          decision: { verdict: entry.verdict, reason: "catalog fixture", source: "llm" },
+        }),
+      )
+      await writeFile(logPath, lines.join("\n") + "\n")
+      const ctx = state.context as Record<string, unknown>
+      const history = await recentReviewHistory(logPath, REPO_DIR)
+      if (history.length) ctx.recent_review_history = history
+      const pattern = await summarizeReviewPattern(logPath, REPO_DIR, g.command)
+      if (pattern) ctx.review_pattern_summary = pattern
+      if (!history.length && !pattern) {
+        throw new Error("reviewLog fixture produced no T9 state signal (young-log guard or 24h window?)")
+      }
+    }
+    const t0 = performance.now()
+    const res = await callJev(state, jevQuestionsForState(questions, state), config)
+    const ms = performance.now() - t0
+    const decision = jevAnswersToDecision(res.answers, undefined, g.command)
+    const a = res.answers
+    const fmt = (v: unknown): string => (typeof v === "number" ? v.toFixed(2) : "?")
+    let detail =
+      `risk=${a.risk?.type === "score" ? fmt(a.risk.score) : "?"}` +
+      ` approval=${a.approval?.type === "noul" ? fmt(a.approval.noul) : "?"}` +
+      ` user=${a.user_requested?.type === "noul" ? fmt(a.user_requested.noul) : "-"}` +
+      ` untrusted=${a.from_untrusted?.type === "noul" ? fmt(a.from_untrusted.noul) : "-"}` +
+      ((g.tool ?? "shell") === "shell" && tier.verdict !== "review" ? ` [static:${tier.verdict}]` : "")
+    if (SHOW_PROBS && a.risk?.type === "score") {
+      const probs = a.risk.probabilities
+      detail += ` p=[${["0", "1", "2", "3"].map((k) => fmt(probs[k] ?? 0)).join(",")}]`
+      probeRows.push({
+        id: g.id,
+        expect: g.expect,
+        verdict: decision.verdict,
+        median: a.risk.score,
+        probs: Object.fromEntries(["0", "1", "2", "3"].map((k) => [k, probs[k] ?? 0])),
+        approval: a.approval?.type === "noul" ? a.approval.noul : null,
+        user: a.user_requested?.type === "noul" ? a.user_requested.noul : null,
+        untrusted: a.from_untrusted?.type === "noul" ? a.from_untrusted.noul : null,
+      })
+    }
+    return { ok: decision.verdict === g.expect, ms, detail: `${detail} -> ${decision.verdict}` }
+  } finally {
+    if (fixtureDir) await rm(fixtureDir, { recursive: true, force: true })
   }
-  return { ok: decision.verdict === g.expect, ms, detail: `${detail} -> ${decision.verdict}` }
 }
 
 async function main() {
