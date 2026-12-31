@@ -478,9 +478,11 @@ export async function callJev(
     }
   } catch (error) {
     if ((error as Error).name === "TimeoutError" || budget.aborted) {
-      throw new Error(`Jev request timed out after ${config.timeoutMs}ms`)
+      throw new Error(`Jev request timed out after ${config.timeoutMs}ms against ${config.baseURL} (model ${config.model})`)
     }
-    throw error
+    // Endpoint context here: a bare ECONNREFUSED does not say which server was meant.
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`System One request to ${config.baseURL} (model ${config.model}) failed: ${detail}`)
   }
   if (!res.ok) {
     const text = await res.text().catch(() => "")

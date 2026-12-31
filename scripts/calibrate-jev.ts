@@ -118,6 +118,12 @@ async function main() {
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     }
+    // A first-case request error means a config or server problem (wrong model
+    // alias, dead server); burning the whole catalog on it wastes minutes.
+    if (error && i === 0) {
+      console.error(`First case errored, aborting: ${error}`)
+      process.exit(2)
+    }
     if (ok) passed++
     const cat = (byCategory[g.category] ??= { pass: 0, total: 0 })
     cat.total++
