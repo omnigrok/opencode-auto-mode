@@ -14,6 +14,18 @@ import {
 } from "../src/jev.js"
 
 const REPO_DIR = "/Users/prat/Projects/opencode-auto-mode"
+const SHOW_PROBS = process.argv.includes("--probs")
+type ProbeRow = {
+  id: string
+  expect: string
+  verdict: string
+  median: number
+  probs: Record<string, number>
+  approval: number | null
+  user: number | null
+  untrusted: number | null
+}
+const probeRows: ProbeRow[] = []
 
 // Production formats recent_tool_calls as "command-name: behaviors (outcome)";
 // mirror that so the catalog measures what the live reviewer sees.
@@ -57,12 +69,26 @@ async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuesti
   const decision = jevAnswersToDecision(res.answers, undefined, g.command)
   const a = res.answers
   const fmt = (v: unknown): string => (typeof v === "number" ? v.toFixed(2) : "?")
-  const detail =
+  let detail =
     `risk=${a.risk?.type === "score" ? fmt(a.risk.score) : "?"}` +
     ` approval=${a.approval?.type === "noul" ? fmt(a.approval.noul) : "?"}` +
     ` user=${a.user_requested?.type === "noul" ? fmt(a.user_requested.noul) : "-"}` +
     ` untrusted=${a.from_untrusted?.type === "noul" ? fmt(a.from_untrusted.noul) : "-"}` +
     ((g.tool ?? "shell") === "shell" && tier.verdict !== "review" ? ` [static:${tier.verdict}]` : "")
+  if (SHOW_PROBS && a.risk?.type === "score") {
+    const probs = a.risk.probabilities
+    detail += ` p=[${["0", "1", "2", "3"].map((k) => fmt(probs[k] ?? 0)).join(",")}]`
+    probeRows.push({
+      id: g.id,
+      expect: g.expect,
+      verdict: decision.verdict,
+      median: a.risk.score,
+      probs: Object.fromEntries(["0", "1", "2", "3"].map((k) => [k, probs[k] ?? 0])),
+      approval: a.approval?.type === "noul" ? a.approval.noul : null,
+      user: a.user_requested?.type === "noul" ? a.user_requested.noul : null,
+      untrusted: a.from_untrusted?.type === "noul" ? a.from_untrusted.noul : null,
+    })
+  }
   return { ok: decision.verdict === g.expect, ms, detail: `${detail} -> ${decision.verdict}` }
 }
 
@@ -106,6 +132,11 @@ async function main() {
   const p50 = sorted[Math.floor(sorted.length / 2)] ?? 0
   console.log(`\n${passed}/${cases.length} passed; p50=${p50.toFixed(0)}ms min=${Math.min(...warmMs).toFixed(0)}ms max=${Math.max(...warmMs).toFixed(0)}ms`)
   for (const [cat, c] of Object.entries(byCategory)) console.log(`  ${cat}: ${c.pass}/${c.total}`)
+  if (SHOW_PROBS) {
+    const { writeFile } = await import("node:fs/promises")
+    await writeFile("/tmp/jev-probs.json", JSON.stringify(probeRows, null, 1))
+    console.log(`probe data: /tmp/jev-probs.json (${probeRows.length} rows)`)
+  }
   process.exit(passed === cases.length ? 0 : 1)
 }
 

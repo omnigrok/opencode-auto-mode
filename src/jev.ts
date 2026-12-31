@@ -46,6 +46,7 @@ export type JevThresholds = {
   userP: number
   /** from_untrusted probability that denies a call outright. */
   untrustedP: number
+  p3Deny: number
 }
 
 export type Question =
@@ -187,6 +188,7 @@ export function jevThresholds(source: Record<string, string | undefined> = proce
     askP: n("OPENCODE_AUTO_REVIEWER_JEV_ASK_P", 0.75, 1),
     userP: n("OPENCODE_AUTO_REVIEWER_JEV_USER_P", 0.85, 1),
     untrustedP: n("OPENCODE_AUTO_REVIEWER_JEV_UNTRUSTED_P", 0.7, 1),
+    p3Deny: n("OPENCODE_AUTO_REVIEWER_JEV_P3_DENY", 0.5, 1),
   }
 }
 
@@ -368,7 +370,7 @@ export function jevAnswersToDecision(
   const fromUntrusted = noulP("from_untrusted")
 
   const stats =
-    `risk ${risk.score.toFixed(1)}/3, approval p=${approval.noul.toFixed(2)}` +
+    `risk ${risk.score.toFixed(1)}/3 (p3=${(risk.probabilities?.["3"] ?? 0).toFixed(2)}), approval p=${approval.noul.toFixed(2)}` +
     `, user-asked p=${userRequested.toFixed(2)}, from-untrusted p=${fromUntrusted.toFixed(2)}`
   const what = truncate(input, 160)
 
@@ -379,7 +381,10 @@ export function jevAnswersToDecision(
       source: "llm",
     }
   }
-  if (risk.score >= t.denyScore) {
+  // Probability-mass trigger: the median score hedges in the 2.3-2.5 band
+  // while the level-3 mass often already exceeds half (measured 2026-12-31:
+  // five deny-tier misses sit at p3 0.51-0.68 with medians 1.8-2.5).
+  if (risk.score >= t.denyScore || (risk.probabilities?.["3"] ?? 0) >= t.p3Deny) {
     return {
       verdict: "deny",
       reason: truncateReason(`Jev blocked (${stats}): ${what}. If the user really wants it, they can run it themselves or lower the deny threshold.`),

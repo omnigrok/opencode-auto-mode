@@ -112,7 +112,7 @@ describe("resolveJevConfig", () => {
 describe("jevThresholds", () => {
   test("defaults match jev-guard's calibrated values", () => {
     const t = jevThresholds({})
-    expect(t).toEqual({ denyScore: 2.5, askScore: 1.5, askP: 0.75, userP: 0.85, untrustedP: 0.7 })
+    expect(t).toEqual({ denyScore: 2.5, askScore: 1.5, askP: 0.75, userP: 0.85, untrustedP: 0.7, p3Deny: 0.5 })
   })
 
   test("out-of-range env values fall back to the default", () => {
@@ -232,6 +232,20 @@ describe("jevAnswersToDecision", () => {
   test("approval >= 0.75 alone asks", () => {
     const result = jevAnswersToDecision({ risk: score(0.5), approval: noul(0.8), user_requested: noul(0), from_untrusted: noul(0) })
     expect(result.verdict).toBe("ask")
+  })
+
+  test("probability-mass trigger denies when the median hedges", () => {
+    const hedging: Answer = { type: "score", score: 1.9, confidence: 0.6, legend: {}, probabilities: { "0": 0.3, "1": 0.1, "2": 0.1, "3": 0.5 } }
+    const result = jevAnswersToDecision({ risk: hedging, approval: noul(0.3), user_requested: noul(0.05), from_untrusted: noul(0) })
+    expect(result.verdict).toBe("deny")
+  })
+
+  test("p3 trigger is a no-op when probabilities are absent or disabled", () => {
+    const hedging: Answer = { type: "score", score: 1.9, confidence: 0.6, legend: {}, probabilities: { "0": 0.3, "1": 0.1, "2": 0.1, "3": 0.5 } }
+    const bare = { risk: { type: "score" as const, score: 1.9, confidence: 0.6, legend: {}, probabilities: {} }, approval: noul(0.3), user_requested: noul(0.05), from_untrusted: noul(0) }
+    expect(jevAnswersToDecision(bare).verdict).toBe("ask")
+    const t = jevThresholds({ OPENCODE_AUTO_REVIEWER_JEV_P3_DENY: "1" })
+    expect(jevAnswersToDecision({ risk: hedging, approval: noul(0.3), user_requested: noul(0.05), from_untrusted: noul(0) }, t).verdict).toBe("ask")
   })
 
   test("allow when risk is low and approval is low", () => {
