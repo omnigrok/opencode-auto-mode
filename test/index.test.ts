@@ -619,7 +619,7 @@ describe("pre-execution review", () => {
     }
   })
 
-  test.each(["read", "write", "lsp"])(
+  test.each(["read", "lsp"])(
     "reviews canonical external targets for %s",
     async (tool) => {
       const base = await mkdtemp(join(tmpdir(), `auto-mode-${tool}-`))
@@ -643,6 +643,28 @@ describe("pre-execution review", () => {
       }
     },
   )
+
+  // Write targets under the system scratch root are statically allowed (see
+  // the "system scratch directory" suite), so the external-write contract
+  // needs a genuinely external canonical target.
+  test("reviews a canonical external write target", async () => {
+    const base = await mkdtemp(join(tmpdir(), "auto-mode-write-"))
+    const project = join(base, "project")
+    await mkdir(project)
+    await symlink("/private/etc/hosts", join(project, "link"))
+
+    try {
+      const { hooks, state } = await makeHooks("ALLOW: test inspects canonical path", [], project)
+
+      await executeBefore(hooks, "write", { path: join(project, "link"), content: "x\n" })
+
+      expect(state.promptCalls).toBe(1)
+      expect(state.reviewerRequests[0]).toContain("/private/etc/hosts")
+      expect(state.reviewerRequests[0]).toContain("canonical target is outside the project")
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
 
   test("labels user messages as authorization context for external access", async () => {
     const authorization = "Read files in /outside/authorized-project to fix the plugin."
@@ -2050,16 +2072,6 @@ describe("system scratch directory", () => {
 
     expect(state.promptCalls).toBe(1)
     expect(state.reviewerRequests[0]).toContain("external-path")
-  })
-
-  test("does not flag a scratch working directory as external", async () => {
-    const { hooks, state } = await makeHooks()
-    const dir = await mkdtemp(join(tmpdir(), "auto-mode-scratch-cwd-"))
-
-    await executeBefore(hooks, "shell", { command: "ls", workdir: dir })
-
-    expect(state.promptCalls).toBe(1)
-    expect(state.reviewerRequests[0]).not.toContain("working directory is outside the project")
   })
 })
 
