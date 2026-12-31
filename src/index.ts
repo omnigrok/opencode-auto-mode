@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { appendFile, lstat, readFile, realpath, stat } from "node:fs/promises"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 import type { Plugin as PluginNS } from "@opencode/plugin"
@@ -268,7 +268,7 @@ const INTERPRETER_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|fish|python3?|node
 const EXEC_FLAG_RE = /(?:^|\s)(?:-c|-e|--command|--eval)(?:\s|$)/
 
 type Analysis = { behaviors: string[]; hardBlockReason?: string }
-type PathInspection = { external: boolean; ambiguous: boolean; targets: Array<{ input: string; canonical: string }> }
+type PathInspection = { external: boolean; scratch: boolean; ambiguous: boolean; targets: Array<{ input: string; canonical: string }> }
 // `reasons` explains why the projection is incomplete so the denial message
 // is self-explanatory in the field (each reason is a human-readable cause).
 type SerializedInvocation = { text: string; incomplete: boolean; reasons: string[] }
@@ -278,6 +278,32 @@ type SerializedInvocation = { text: string; incomplete: boolean; reasons: string
 function isOutsideWorkspace(workspace: string, target: string): boolean {
   const local = relative(workspace, target)
   return local === ".." || local.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(local)
+}
+
+// System scratch roots: $TMPDIR (macOS: /var/folders/.../T/), /tmp, /var/tmp.
+// The harness directs agents to use these for scratch work, so a canonical
+// target there is not "outside the project" in the security sense. Without
+// this, scratch writes carry the external-path signal and the reviewer scores
+// them against the "reaches outside the workspace" risk band.
+const SCRATCH_PATTERN = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T\//
+let scratchRoots: Promise<string[]> | null = null
+function systemScratchRoots(): Promise<string[]> {
+  scratchRoots ??= Promise.all(
+    [tmpdir(), "/tmp", "/private/tmp", "/var/tmp"].map(async (root) => {
+      try {
+        return await realpath(root)
+      } catch {
+        return root
+      }
+    }),
+  ).then((roots) => [...new Set(roots)])
+  return scratchRoots
+}
+async function isSystemScratch(canonical: string): Promise<boolean> {
+  if (SCRATCH_PATTERN.test(canonical)) return true
+  const separator = process.platform === "win32" ? "\\" : "/"
+  const roots = await systemScratchRoots()
+  return roots.some((root) => canonical === root || canonical.startsWith(root.replace(/[/\\]+$/, "") + separator))
 }
 
 async function canonicalizeTarget(input: string, directory: string, canonicalWorkspace: string) {
@@ -362,7 +388,8 @@ async function inspectToolPaths(tool: string, args: Record<string, unknown>, dir
     }
   }
   const targets = await Promise.all([...new Set(pathValues)].map((v) => canonicalizeTarget(v, directory, canonicalWorkspace)))
-  return { external: targets.some((t) => t.external), ambiguous: ambiguousShellSyntax || targets.some((t) => t.ambiguous), targets: targets.map(({ input, canonical }) => ({ input, canonical })) }
+  const scratch = await Promise.all(targets.map((t) => isSystemScratch(t.canonical)))
+  return { external: targets.some((t) => t.external), scratch: targets.length > 0 && scratch.every(Boolean), ambiguous: ambiguousShellSyntax || targets.some((t) => t.ambiguous), targets: targets.map(({ input, canonical }) => ({ input, canonical })) }
 }
 
 function serializedPathTargets(pi: PathInspection) {
@@ -559,6 +586,15 @@ function analyzeTool(tool: string, args: Record<string, unknown>): Analysis {
   return { behaviors }
 }
 
+// Redaction hit in file content: the review path blocks these payloads, so
+// the static scratch allowance must not bypass that gate.
+function carriesSecretShape(args: Record<string, unknown>): boolean {
+  return ["content", "oldString", "newString"].some((key) => {
+    const value = args[key]
+    return typeof value === "string" && redactSecrets(value) !== value
+  })
+}
+
 function staticToolDecision(tool: string, args: Record<string, unknown>, analysis: Analysis, pi: PathInspection): Decision | null {
   if (SHELL_TOOL_NAMES.has(tool)) {
     const command = typeof args.command === "string" ? args.command.trim() : ""
@@ -567,6 +603,12 @@ function staticToolDecision(tool: string, args: Record<string, unknown>, analysi
     if (typeof args.workdir === "string" && args.workdir.trim()) return null
     if (pi.external || pi.ambiguous) return null
     return sr
+  }
+  if ((tool === "write" || tool === "edit") && pi.scratch && !pi.ambiguous) {
+    const target = fileTargetOf(args) ?? ""
+    if (!SECRET_FILE_RE.test(target) && !carriesSecretShape(args)) {
+      return { verdict: "allow", reason: "write inside the system scratch directory", source: "static-allow" as const }
+    }
   }
   if (tool === "read") {
     const filePath = fileTargetOf(args) ?? ""
