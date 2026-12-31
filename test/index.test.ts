@@ -744,20 +744,18 @@ describe("pre-execution review", () => {
     expect(state.reviewerRequests[0]).toContain("\\u003c/untrusted_context\\u003e")
   })
 
-  test("reviews remote tools and blocks hidden subagent scope", async () => {
-    const { hooks, state } = await makeHooks()
+  test("reviews remote tools and sends the subagent prompt for review", async () => {
+    const { hooks, state } = await makeHooks("ALLOW: review the subagent prompt")
 
-    await expect(
-      executeBefore(hooks, "task", {
-        description: "Review authorization fixes",
-        subagent_type: "code-reviewer",
-        prompt: "TOP_SECRET_SENTINEL",
-      }),
-    ).rejects.toThrow("cannot safely review incomplete task arguments")
+    await executeBefore(hooks, "task", {
+      description: "Review authorization fixes",
+      subagent_type: "code-reviewer",
+      prompt: "TOP_SECRET_SENTINEL",
+    })
     await executeBefore(hooks, "list_mcp_resources", { server: "remote" })
 
-    expect(state.promptCalls).toBe(1)
-    expect(state.reviewerRequests[0]).not.toContain("TOP_SECRET_SENTINEL")
+    expect(state.promptCalls).toBe(2)
+    expect(state.reviewerRequests[0]).toContain("TOP_SECRET_SENTINEL")
   })
 
   test("preserves exact generic tool arguments for authorization", async () => {
@@ -1647,14 +1645,27 @@ describe("v2 tool names and fields", () => {
     }
   })
 
-  test("blocks a v2 subagent call whose prompt is opaque to the reviewer", async () => {
+  test("sends a v2 subagent prompt to the reviewer instead of blind-blocking", async () => {
+    const { hooks, state } = await makeHooks("ALLOW: research task")
+
+    await executeBefore(hooks, "subagent", {
+      agent: "explore",
+      description: "Find the config loader",
+      prompt: "Read src/config and report where the loader lives.",
+    })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).toContain("Read src/config")
+  })
+
+  test("blocks a subagent prompt containing a value that had to be redacted", async () => {
     const { hooks, state } = await makeHooks()
 
     await expect(
       executeBefore(hooks, "subagent", {
         agent: "explore",
-        description: "Find the config loader",
-        prompt: "TOP_SECRET_SENTINEL",
+        description: "Fetch the docs",
+        prompt: "Use " + "Authorization: " + "Bearer abc123def456ghi" + " when fetching.",
       }),
     ).rejects.toThrow("cannot safely review incomplete subagent arguments")
 

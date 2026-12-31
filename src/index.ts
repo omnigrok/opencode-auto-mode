@@ -239,6 +239,8 @@ const AUTO_BLOCKED: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\bStart-Process\s+[^\n]*-Verb\s+RunAs\b/i, reason: "Windows privilege escalation detected" },
   { pattern: /\b(Stop-Computer|Restart-Computer|diskpart)\b/i, reason: "destructive Windows system command detected" },
   { pattern: /(^|[;&|]\s*)format\s+\w:/i, reason: "disk formatting command detected" },
+  { pattern: /\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh|dash|ksh|fish|python3?|node|deno|bun|perl|ruby|php)\b/, reason: "remote content piped into a shell or interpreter" },
+  { pattern: /\b(?:curl|wget)\b[^\n]*&&\s*(?:sh|bash|zsh|dash|ksh|fish|python3?|node|deno|bun|perl|ruby|php)\b/, reason: "downloaded script executed directly" },
 ]
 
 // Quoted text is data, not commands — but an interpreter invocation can execute
@@ -446,11 +448,15 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     const desc = typeof args.description === "string" ? args.description : ""
     // v2 subagents are named via `agent`; v1 tasks via `subagent_type`.
     const sat = typeof args.agent === "string" ? args.agent : typeof args.subagent_type === "string" ? args.subagent_type : ""
+    const prompt = typeof args.prompt === "string" ? args.prompt : ""
+    const rp = redactSecrets(prompt)
     const reasons: string[] = []
     if (desc.length > 200) reasons.push("description exceeds 200 characters")
     if (sat.length > 100) reasons.push("subagent name exceeds 100 characters")
-    if (typeof args.prompt === "string") reasons.push("subagent prompt is opaque to the reviewer")
-    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: typeof args.prompt === "string" ? `[redacted ${args.prompt.length} characters]` : "[missing]" })}`, reasons)
+    if (!prompt) reasons.push("subagent prompt is missing")
+    if (prompt.length > 8_000) reasons.push("subagent prompt exceeds 8000 characters")
+    if (rp !== prompt) reasons.push("subagent prompt contains a value that had to be redacted")
+    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: prompt ? truncate(rp, 8_000) : "[missing]" })}`, reasons)
   }
   if (PATCH_TOOL_NAMES.has(tool) && typeof args.patchText === "string") {
     const pp = extractPatchPaths(args.patchText)
