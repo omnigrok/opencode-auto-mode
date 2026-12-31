@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
 import { appendFile, lstat, readFile, realpath, stat } from "node:fs/promises"
+import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 import type { Plugin as PluginNS } from "@opencode/plugin"
@@ -505,6 +506,25 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
 // with an explicit flag instead of a vocabulary mention hard-blocking.
 const SECRET_FILE_RE = /(^|\/)(id_[rd]sa(?:\.pub)?|[^/\s]*\.(?:pem|p12|pfx|key|ppk)|\.env(?:\.[A-Za-z0-9]+)?|[^/\s]*credentials[^/\s]*|\.npmrc|\.netrc|\.pypirc|\.git-credentials)$/i
 
+// The user's own instruction surface: skill files and agent instructions are
+// read-only, user-invoked, and part of how skills load — reading them must
+// never reach the reviewer (a @skill invocation should be silent).
+const TRUSTED_INSTRUCTION_ROOTS = [
+  join(homedir(), ".agents", "skills"),
+  join(homedir(), ".claude", "skills"),
+  join(homedir(), ".config", "opencode", "skill"),
+  join(homedir(), ".config", "opencode", "skills"),
+  join(homedir(), ".opencode", "skills"),
+]
+const TRUSTED_INSTRUCTION_FILES = [join(homedir(), ".config", "opencode", "AGENTS.md")]
+
+function isTrustedInstructionPath(filePath: string): boolean {
+  if (!filePath) return false
+  const resolved = isAbsolute(filePath) ? filePath : resolve(filePath)
+  if (TRUSTED_INSTRUCTION_FILES.includes(resolved)) return true
+  return TRUSTED_INSTRUCTION_ROOTS.some((root) => resolved.startsWith(root + "/"))
+}
+
 function analyzeTool(tool: string, args: Record<string, unknown>): Analysis {
   if (SHELL_TOOL_NAMES.has(tool)) return analyzeCommand(typeof args.command === "string" ? args.command : "")
   const behaviors = [`tool-call: invokes the ${tool} tool`]
@@ -523,17 +543,20 @@ function staticToolDecision(tool: string, args: Record<string, unknown>, analysi
     if (pi.external || pi.ambiguous) return null
     return sr
   }
+  if (tool === "read") {
+    const filePath = fileTargetOf(args) ?? ""
+    const name = basename(filePath)
+    if (name === ".env" || (name.startsWith(".env.") && name !== ".env.example")) return null
+    if (isTrustedInstructionPath(filePath)) {
+      return { verdict: "allow", reason: "trusted instruction file (skills, agent instructions)", source: "static-allow" as const }
+    }
+  }
   if (!STATICALLY_ALLOWED_TOOLS.has(tool)) return null
   if (pi.external || pi.ambiguous) return null
   if (PATCH_TOOL_NAMES.has(tool)) {
     const patchText = typeof args.patchText === "string" ? args.patchText : ""
     const pp = extractPatchPaths(patchText)
     if (!patchText || patchText.length > 8_000 || pp.incomplete || pp.paths.length === 0 || pp.paths.length > 100 || pp.paths.some((p) => p.length > 500)) return null
-  }
-  if (tool === "read") {
-    const filePath = fileTargetOf(args) ?? ""
-    const name = basename(filePath)
-    if (name === ".env" || (name.startsWith(".env.") && name !== ".env.example")) return null
   }
   return { verdict: "allow", reason: `conservative local read-only ${tool} operation`, source: "static-allow" as const }
 }

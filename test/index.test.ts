@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { tmpdir, homedir } from "node:os"
 import { join } from "node:path"
 
 import autoMode from "../src/index.ts"
@@ -2356,6 +2356,88 @@ describe("generic argument cap", () => {
       const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
       await expect(executeBefore(hooks, "mcp_note", { body: `sk-${"a".repeat(30)}` })).rejects.toThrow("incomplete")
       expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+})
+
+describe("trusted instruction reads", () => {
+  const OPTIONS = {
+    enabled: true,
+    model: "openai/test-model",
+    reviewMode: "jev",
+    jevRefusalLog: join(tmpdir(), "opencode-auto-mode-test-refusals.jsonl"),
+  }
+
+  const allowBody = {
+    model: "m",
+    answers: {
+      risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+      approval: { type: "noul", noul: 0.1 },
+      user_requested: { type: "noul", noul: 0 },
+      from_untrusted: { type: "noul", noul: 0 },
+    },
+    usage: { input: 1, output: 0 },
+  }
+
+  function stubFetch() {
+    const real = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return { ok: true, status: 200, statusText: "OK", text: async () => "", json: async () => allowBody }
+    }) as unknown as typeof fetch
+    return {
+      calls: () => calls,
+      restore: () => {
+        globalThis.fetch = real
+      },
+    }
+  }
+
+  const home = homedir()
+
+  test("a skill file read is static-allowed without the reviewer", async () => {
+    const stub = stubFetch()
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, OPTIONS)
+      await executeBefore(hooks, "read", { path: join(home, ".agents", "skills", "poteto-mode", "SKILL.md") })
+      expect(stub.calls()).toBe(0)
+      expect(state.promptCalls).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("the global agent instructions file is static-allowed", async () => {
+    const stub = stubFetch()
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, OPTIONS)
+      await executeBefore(hooks, "read", { path: join(home, ".config", "opencode", "AGENTS.md") })
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("an untrusted external read still reaches the reviewer", async () => {
+    const stub = stubFetch()
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, OPTIONS)
+      await executeBefore(hooks, "read", { path: "/tmp/notes.md" })
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("a .env read still reaches the reviewer", async () => {
+    const stub = stubFetch()
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, OPTIONS)
+      await executeBefore(hooks, "read", { path: "/workspace/project/.env" })
+      expect(stub.calls()).toBe(1)
     } finally {
       stub.restore()
     }
