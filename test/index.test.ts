@@ -2002,11 +2002,11 @@ describe("tri-state ask verdict", () => {
     const stub = stubJevFetch(askPayload())
     try {
       const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+      // Measured runtime shape: command in resources[0], metadata empty.
       const event = {
         sessionID: "session",
         action: "shell",
-        resources: ["/workspace/project"],
-        metadata: { command: "printf test" },
+        resources: ["printf test"],
         effect: "allow",
       }
 
@@ -2028,8 +2028,7 @@ describe("tri-state ask verdict", () => {
       const event = {
         sessionID: "session",
         action: "shell",
-        resources: ["/workspace/project"],
-        metadata: { command: "printf test" },
+        resources: ["printf test"],
         effect: "ask",
       }
 
@@ -2125,8 +2124,7 @@ describe("tri-state ask verdict", () => {
           id: "ask-permission",
           sessionID: "session",
           action: "shell",
-          resources: [],
-          metadata: { command: "printf test" },
+          resources: ["printf test"],
           source: { type: "tool", messageID: "message", id: "call" },
         },
       })

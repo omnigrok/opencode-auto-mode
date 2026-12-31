@@ -40,6 +40,7 @@ type PermissionAskedRequest = {
   requestID: PermissionRequestID
   action: string
   metadata?: Record<string, unknown>
+  resources?: readonly string[]
   callID?: string
 }
 
@@ -1077,8 +1078,11 @@ export default Plugin.define({
 
     async function handlePermissionEvent(request: PermissionAskedRequest) {
       if (!REVIEW_PERMISSIONS.has(request.action)) return
-      const command = request.metadata?.command
-      if (typeof command !== "string" || !command.trim()) return
+      // Measured runtime shape: the command arrives in resources[0];
+      // metadata.command only when a host supplies it.
+      const fromMetadata = typeof request.metadata?.command === "string" ? request.metadata.command.trim() : ""
+      const command = fromMetadata || (request.resources?.[0] ?? "").trim()
+      if (!command) return
 
       let decision: Decision
       try {
@@ -1215,28 +1219,18 @@ export default Plugin.define({
       }
       await reportDecision(decision)
       if (decision.verdict === "ask") {
-        // Shell tools get their user prompt from the permission evaluate hook;
-        // passing through here avoids double-judging the same cached decision.
-        if (SHELL_TOOL_NAMES.has(tool)) {
-          await log("info", "Pre-execution tool review deferred to the user prompt", {
-            tool,
-            callID: event.id,
-            reason: decision.reason,
-          })
-          return
-        }
-        // Non-shell: hand the verdict to the permission layer, which can
-        // prompt the user with the reason instead of failing closed.
+        // Hand the verdict to the permission layer; the evaluate hook turns it
+        // into a user prompt carrying the reviewer's reason.
         defer(decision)
-        await log("info", "Pre-execution tool review uncertain; deferring to the permission prompt", {
+        await log("info", "Pre-execution tool review deferred to the user prompt", {
           tool,
           callID: event.id,
           reason: decision.reason,
         })
         return
       }
-      if (decision.verdict === "allow" && !SHELL_TOOL_NAMES.has(tool)) {
-        // Let the evaluate hook suppress the configured ask for this call.
+      if (decision.verdict === "allow") {
+        // Let the evaluate hook apply this verdict instead of re-reviewing.
         defer(decision)
       }
       if (decision.verdict === "deny") {
@@ -1263,7 +1257,10 @@ export default Plugin.define({
         return
       }
       if (!REVIEW_PERMISSIONS.has(event.action)) return
-      const command = typeof event.metadata?.command === "string" ? event.metadata.command.trim() : ""
+      // Measured runtime shape: the command arrives in resources[0];
+      // metadata.command only when a host supplies it.
+      const fromMetadata = typeof event.metadata?.command === "string" ? event.metadata.command.trim() : ""
+      const command = fromMetadata || (event.resources?.[0] ?? "").trim()
       if (!command) return
       try {
         const analysis = analyzeCommand(command)
@@ -1309,6 +1306,7 @@ export default Plugin.define({
               sessionID?: string
               action?: string
               metadata?: Record<string, unknown>
+              resources?: string[]
               source?: { type?: string; id?: string }
             }
           }
@@ -1321,6 +1319,7 @@ export default Plugin.define({
             requestID: data.id as PermissionRequestID,
             action: data.action,
             metadata: data.metadata,
+            resources: data.resources,
             callID: data.source?.type === "tool" && typeof data.source.id === "string" ? data.source.id : undefined,
           })
         }
