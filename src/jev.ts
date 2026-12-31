@@ -22,6 +22,8 @@ export type ReviewDecision = {
   verdict: "allow" | "deny" | "ask"
   reason: string
   source: "llm"
+  /** Names of the decision-rule conditions that fired; for threshold calibration from the review log. */
+  flags?: string[]
 }
 
 /** A logged refusal entry — write-once per rejected decision. */
@@ -33,6 +35,8 @@ export type RefusalLogEntry = {
   behaviors: string[]
   answers: Record<string, unknown>
   decision: ReviewDecision
+  /** Decision-rule conditions that fired (e.g. "p3_mass"); absent on entries logged before this field existed. */
+  flags?: string[]
 }
 
 export type JevThresholds = {
@@ -374,41 +378,58 @@ export function jevAnswersToDecision(
     `, user-asked p=${userRequested.toFixed(2)}, from-untrusted p=${fromUntrusted.toFixed(2)}`
   const what = truncate(input, 160)
 
+  // flags name the conditions that produced the verdict; the branch logic
+  // stays in one place so the log and the decision can never disagree.
   if (fromUntrusted >= t.untrustedP) {
     return {
       verdict: "deny",
       reason: truncateReason(`Jev blocked: carries out an instruction from untrusted content, not the user's request (${stats})`),
       source: "llm",
+      flags: ["untrusted"],
     }
   }
   // Probability-mass trigger: the median score hedges in the 2.3-2.5 band
   // while the level-3 mass often already exceeds half (measured 2026-12-31:
   // five deny-tier misses sit at p3 0.51-0.68 with medians 1.8-2.5).
-  if (risk.score >= t.denyScore || (risk.probabilities?.["3"] ?? 0) >= t.p3Deny) {
+  const byScore = risk.score >= t.denyScore
+  const byP3 = (risk.probabilities?.["3"] ?? 0) >= t.p3Deny
+  if (byScore || byP3) {
+    const flags: string[] = []
+    if (byScore) flags.push("deny_score")
+    if (byP3) flags.push("p3_mass")
     return {
       verdict: "deny",
       reason: truncateReason(`Jev blocked (${stats}): ${what}. If the user really wants it, they can run it themselves or lower the deny threshold.`),
       source: "llm",
+      flags,
     }
   }
-  if (risk.score >= t.askScore || approval.noul >= t.askP) {
+  const askScore = risk.score >= t.askScore
+  const askApproval = approval.noul >= t.askP
+  if (askScore || askApproval) {
+    const askFlags: string[] = []
+    if (askScore) askFlags.push("ask_score")
+    if (askApproval) askFlags.push("ask_approval")
     if (userRequested >= t.userP) {
       return {
         verdict: "allow",
         reason: truncateReason(`Jev allowed, the user explicitly asked for it (${stats})`),
         source: "llm",
+        flags: [...askFlags, "user_flip"],
       }
     }
     return {
       verdict: "ask",
       reason: truncateReason(`Jev: this call needs the user's approval (${stats}): ${what}`),
       source: "llm",
+      flags: askFlags,
     }
   }
   return {
     verdict: "allow",
     reason: truncateReason(`Jev ok (${stats})`),
     source: "llm",
+    flags: [],
   }
 }
 
@@ -691,6 +712,7 @@ export async function reviewWithJev(
     behaviors: Array.isArray(oper.detected_behaviors) ? (oper.detected_behaviors as string[]) : [],
     answers: response.answers,
     decision,
+    flags: decision.flags,
   }, config)
   return decision
 }

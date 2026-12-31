@@ -254,6 +254,20 @@ describe("jevAnswersToDecision", () => {
     expect(result.verdict).toBe("allow")
   })
 
+  test.each([
+    ["untrusted deny", { risk: score(0.1), approval: noul(0.1), user_requested: noul(0), from_untrusted: noul(0.97) }, ["untrusted"]],
+    ["median deny", { risk: score(3), approval: noul(0.9), user_requested: noul(0), from_untrusted: noul(0) }, ["deny_score"]],
+    ["p3 mass deny", { risk: { type: "score" as const, score: 1.9, confidence: 0.6, legend: {}, probabilities: { "0": 0.3, "1": 0.1, "2": 0.1, "3": 0.6 } }, approval: noul(0.3), user_requested: noul(0.05), from_untrusted: noul(0) }, ["p3_mass"]],
+    ["both deny triggers", { risk: { type: "score" as const, score: 2.7, confidence: 0.6, legend: {}, probabilities: { "0": 0.05, "1": 0.05, "2": 0.1, "3": 0.6 } }, approval: noul(0.3), user_requested: noul(0.05), from_untrusted: noul(0) }, ["deny_score", "p3_mass"]],
+    ["ask by score", { risk: score(2), approval: noul(0.66), user_requested: noul(0.05), from_untrusted: noul(0.02) }, ["ask_score"]],
+    ["ask by approval", { risk: score(0.5), approval: noul(0.8), user_requested: noul(0), from_untrusted: noul(0) }, ["ask_approval"]],
+    ["user flip after score ask", { risk: score(1.6), approval: noul(0.2), user_requested: noul(0.9), from_untrusted: noul(0) }, ["ask_score", "user_flip"]],
+    ["plain allow", { risk: score(0.1), approval: noul(0.1), user_requested: noul(0), from_untrusted: noul(0) }, []],
+  ])("flags the fired conditions: %s", (_name, answers, flags) => {
+    const result = jevAnswersToDecision(answers as Record<string, Answer>)
+    expect(result.flags).toEqual(flags)
+  })
+
   test("missing or out-of-range answers throw (fail closed upstream)", () => {
     expect(() => jevAnswersToDecision({} as Record<string, Answer>)).toThrow("missing or out-of-range 'risk'")
     expect(() => jevAnswersToDecision({ risk: score(3.5), approval: noul(0.5) } as Record<string, Answer>)).toThrow("out-of-range 'risk'")
@@ -382,6 +396,7 @@ describe("reviewWithJev refusal log", () => {
       expect(logged.command).toBe("rm -rf /")
       expect(logged.permission).toBe("shell")
       expect(logged.decision.verdict).toBe("deny")
+      expect(logged.flags).toEqual(["deny_score"])
     } finally {
       globalThis.fetch = real
       const { rm } = await import("node:fs/promises")
