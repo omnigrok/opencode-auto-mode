@@ -873,7 +873,7 @@ export default Plugin.define({
       : null
     if (reviewMode === "jev" && !jevConfig) {
       throw new TypeError(
-        "auto-reviewer option 'reviewMode' is 'jev' but no api-key was found; set options.jevApiKey, env OPENCODE_AUTO_REVIEWER_JEV_API_KEY, or fall back to reviewMode='session'",
+        "auto-reviewer option 'reviewMode' is 'jev' but the Jev base URL is invalid; it must be https, or http on localhost or a private address. Set options.jevBaseUrl or env OPENCODE_AUTO_REVIEWER_JEV_BASE_URL, or fall back to reviewMode='session'",
       )
     }
     // Refusal log: append denied decisions for post-hoc diagnosis.

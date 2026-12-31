@@ -1940,31 +1940,25 @@ describe("tri-state ask verdict", () => {
     jevRefusalLog: join(tmpdir(), "opencode-auto-mode-test-refusals.jsonl"),
   }
 
-  // Answers that land in the combiner's ask bucket: choice=allow, confidence
-  // 0.42, exactly one non-hard noul firing (network_write 0.55).
+  // Answers that land in the ask band: risk 2.0 (>= askScore 1.5), approval
+  // below threshold, user did not request it.
   function askPayload() {
     return {
-      model: "typesafe/jev-1.14",
+      model: "unsloth/Qwen4-35B-A3B-MLX-4Bit",
       answers: {
-        decision: { type: "choice", choice: "allow", confidence: 0.42, probabilities: { allow: 0.65, block: 0.35 } },
-        secrets_risk: { type: "noul", noul: 0.03 },
-        destructive_risk: { type: "noul", noul: 0.01 },
-        external_access: { type: "noul", noul: 0.11 },
-        remote_execution: { type: "noul", noul: 0.01 },
-        git_destructive: { type: "noul", noul: 0.01 },
-        persistence_or_exposure: { type: "noul", noul: 0.02 },
-        network_write: { type: "noul", noul: 0.55 },
-        cloud_infra_access: { type: "noul", noul: 0.01 },
+        risk: { type: "score", score: 2.0, confidence: 0.9, legend: {}, probabilities: {} },
+        approval: { type: "noul", noul: 0.66 },
+        user_requested: { type: "noul", noul: 0.05 },
+        from_untrusted: { type: "noul", noul: 0.02 },
       },
-      usage: { input_tokens: 10, output_tokens: 5 },
+      usage: { input_tokens: 10, output_tokens: 0 },
     }
   }
 
-  // Same ambiguity window, but a hard-block noul fires: must deny, not ask.
+  // Same call, but from_untrusted fires: must deny, not ask.
   function hardDenyPayload() {
     const payload = askPayload()
-    payload.answers.network_write = { type: "noul", noul: 0.01 }
-    payload.answers.destructive_risk = { type: "noul", noul: 0.9 }
+    payload.answers.from_untrusted = { type: "noul", noul: 0.9 }
     return payload
   }
 
@@ -1998,7 +1992,7 @@ describe("tri-state ask verdict", () => {
       await hooks.permissionHooks["evaluate"]?.(event)
 
       expect(event.effect).toBe("ask")
-      expect(event.message).toContain("network_write=0.55")
+      expect(event.message).toContain("risk 2.0/3")
       expect(state.promptCalls).toBe(0)
       expect(stub.calls()).toBe(1)
     } finally {
@@ -2006,7 +2000,7 @@ describe("tri-state ask verdict", () => {
     }
   })
 
-  test("evaluate hook denies a hard-block signal even inside the ambiguity window", async () => {
+  test("evaluate hook denies a from_untrusted signal even at low risk", async () => {
     const stub = stubJevFetch(hardDenyPayload())
     try {
       const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
@@ -2021,7 +2015,7 @@ describe("tri-state ask verdict", () => {
       await hooks.permissionHooks["evaluate"]?.(event)
 
       expect(event.effect).toBe("deny")
-      expect(event.message).toContain("destructive_risk=0.90")
+      expect(event.message).toContain("untrusted")
     } finally {
       stub.restore()
     }

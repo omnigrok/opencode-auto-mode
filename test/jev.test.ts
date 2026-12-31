@@ -1,90 +1,153 @@
 import { describe, expect, test } from "bun:test"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
 
-import { resolveJevConfig, buildJevState, buildJevQuestions, jevAnswersToDecision } from "../src/jev.js"
+import {
+  resolveJevConfig,
+  systemOneUrl,
+  jevThresholds,
+  buildJevState,
+  buildJevQuestions,
+  jevAnswersToDecision,
+  callJev,
+  reviewWithJev,
+  type Answer,
+  type JevConfig,
+} from "../src/jev.js"
+
+describe("systemOneUrl", () => {
+  test("appends /v1/systemone to a bare base", () => {
+    expect(systemOneUrl("http://localhost:8000")).toBe("http://localhost:8000/v1/systemone")
+  })
+
+  test("does not double-append when the path is already present", () => {
+    expect(systemOneUrl("http://127.0.0.1:8000/v1/systemone")).toBe("http://127.0.0.1:8000/v1/systemone")
+  })
+
+  test("allows plain http only on loopback or private addresses", () => {
+    expect(() => systemOneUrl("http://evil.example.com")).toThrow("must be https")
+    expect(systemOneUrl("http://192.168.1.5:8009")).toBe("http://192.168.1.5:8009/v1/systemone")
+    expect(systemOneUrl("https://api.typesafe.ai")).toBe("https://api.typesafe.ai/v1/systemone")
+  })
+
+  test("strips trailing slashes, query, and hash", () => {
+    expect(systemOneUrl("http://localhost:8000/?x=1#h")).toBe("http://localhost:8000/v1/systemone")
+  })
+})
 
 describe("resolveJevConfig", () => {
-  test("returns null when no API key is available", () => {
+  test("defaults to the local System One server with no API key required", () => {
+    delete process.env["OPENCODE_AUTO_REVIEWER_JEV_BASE_URL"]
+    delete process.env["JEV_BASE_URL"]
     delete process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"]
     delete process.env["TYPESAFE_API_KEY"]
     delete process.env["ORCAROUTER_API_KEY"]
     const result = resolveJevConfig({}, 60_000)
-    expect(result).toBeNull()
-  })
-
-  test("uses options.jevApiKey when present", () => {
-    const result = resolveJevConfig({ jevApiKey: "sk-orca-test-key" }, 45_000)
     expect(result).not.toBeNull()
     if (result) {
-      expect(result.apiKey).toBe("sk-orca-test-key")
-      expect(result.timeoutMs).toBe(45_000)
-      expect(result.model).toBe("typesafe/jev-1.14")
-      expect(result.baseURL).toBe("https://api.orcarouter.ai/v1/systemone")
+      expect(result.baseURL).toBe("http://localhost:8000/v1/systemone")
+      expect(result.model).toBe("unsloth/Qwen4-35B-A3B-MLX-4Bit")
+      expect(result.apiKey).toBe("")
     }
   })
 
-  test("respects timeout bounds", () => {
-    let result = resolveJevConfig({ jevTimeoutMs: 100 }, 60_000)
-    if (result) expect(result.timeoutMs).toBe(1_000) // clamped min
-    result = resolveJevConfig({ jevTimeoutMs: 500_000 }, 60_000)
-    if (result) expect(result.timeoutMs).toBe(300_000) // clamped max
-  })
-
-  test("allows model override via jevModel option", () => {
-    const result = resolveJevConfig({ jevApiKey: "k", jevModel: "custom/jev-v2" }, 60_000)
-    if (result) expect(result.model).toBe("custom/jev-v2")
-  })
-
-  test("base URL comes from jevBaseUrl option first", () => {
-    const result = resolveJevConfig({ jevApiKey: "k", jevBaseUrl: "http://local:9999/v1/systemone" }, 60_000)
+  test("options.jevBaseUrl wins and accepts a full systemone URL", () => {
+    const result = resolveJevConfig({ jevBaseUrl: "http://local:9999/v1/systemone" }, 60_000)
     if (result) expect(result.baseURL).toBe("http://local:9999/v1/systemone")
   })
 
-  test("falls back to OPENCODE_AUTO_REVIEWER_JEV_API_KEY env var", async () => {
-    process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"] = "env-key-from-fallback"
+  test("returns null for an invalid or non-local plain-http base URL", () => {
+    expect(resolveJevConfig({ jevBaseUrl: "http://public.example.com" }, 60_000)).toBeNull()
+    expect(resolveJevConfig({ jevBaseUrl: "not a url" }, 60_000)).toBeNull()
+  })
+
+  test("JEV_BASE_URL env is honored (jev-guard compatibility)", () => {
+    process.env["JEV_BASE_URL"] = "http://127.0.0.1:8009"
     try {
-      const { resolveJevConfig: rjc } = await import("../src/jev.js")
-      const result = rjc({}, 30_000)
-      expect(result).not.toBeNull()
-      if (result) expect(result.apiKey).toBe("env-key-from-fallback")
+      const result = resolveJevConfig({}, 60_000)
+      if (result) expect(result.baseURL).toBe("http://127.0.0.1:8009/v1/systemone")
     } finally {
-      delete process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"]
+      delete process.env["JEV_BASE_URL"]
     }
   })
 
-  test("TYPE_SAFE env fallback works (dynamic import)", async () => {
+  test("a provider key meant for another host is never sent to a custom server", () => {
     process.env["TYPESAFE_API_KEY"] = "ts-key"
+    process.env["ORCAROUTER_API_KEY"] = "orca-key"
     try {
-      const { resolveJevConfig: rjc } = await import("../src/jev.js")
-      const result = rjc({}, 60_000)
-      expect(result).not.toBeNull()
-      if (result) expect(result.apiKey).toBe("ts-key")
+      const local = resolveJevConfig({}, 60_000)
+      if (local) expect(local.apiKey).toBe("")
+      const typesafe = resolveJevConfig({ jevBaseUrl: "https://api.typesafe.ai" }, 60_000)
+      if (typesafe) expect(typesafe.apiKey).toBe("ts-key")
+      const orca = resolveJevConfig({ jevBaseUrl: "https://api.orcarouter.ai" }, 60_000)
+      if (orca) expect(orca.apiKey).toBe("orca-key")
     } finally {
       delete process.env["TYPESAFE_API_KEY"]
+      delete process.env["ORCAROUTER_API_KEY"]
     }
+  })
+
+  test("explicit keys win: option > our env > JEV_BASE_API_KEY", () => {
+    process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"] = "env-key"
+    process.env["JEV_BASE_API_KEY"] = "base-key"
+    try {
+      expect(resolveJevConfig({ jevApiKey: "opt-key" }, 60_000)?.apiKey).toBe("opt-key")
+      expect(resolveJevConfig({}, 60_000)?.apiKey).toBe("env-key")
+      delete process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"]
+      expect(resolveJevConfig({}, 60_000)?.apiKey).toBe("base-key")
+    } finally {
+      delete process.env["OPENCODE_AUTO_REVIEWER_JEV_API_KEY"]
+      delete process.env["JEV_BASE_API_KEY"]
+    }
+  })
+
+  test("respects timeout bounds and model override", () => {
+    expect(resolveJevConfig({ jevTimeoutMs: 100 }, 60_000)?.timeoutMs).toBe(1_000)
+    expect(resolveJevConfig({ jevTimeoutMs: 500_000 }, 60_000)?.timeoutMs).toBe(300_000)
+    expect(resolveJevConfig({ jevModel: "custom/jev-v2" }, 60_000)?.model).toBe("custom/jev-v2")
+  })
+})
+
+describe("jevThresholds", () => {
+  test("defaults match jev-guard's calibrated values", () => {
+    const t = jevThresholds({})
+    expect(t).toEqual({ denyScore: 2.5, askScore: 1.5, askP: 0.75, userP: 0.85, untrustedP: 0.7 })
+  })
+
+  test("out-of-range env values fall back to the default", () => {
+    const t = jevThresholds({ OPENCODE_AUTO_REVIEWER_JEV_DENY_SCORE: "9", OPENCODE_AUTO_REVIEWER_JEV_ASK_P: "-1" })
+    expect(t.denyScore).toBe(2.5)
+    expect(t.askP).toBe(0.75)
   })
 })
 
 // buildJevState is async because it loads the embedded policy.
 describe("buildJevState", () => {
-  test("produces a structured object with all fields", async () => {
+  test("produces jev-guard's action state shape plus our static labels and policy", async () => {
     const state = await buildJevState("git status", "shell", "/workspace/project", "project", {
       firstUser: "help me check the repo",
-      recentUser: ["what about branch?"],
-      recentAssistant: [],
+      recentUser: ["what about branch?", "help me check the repo"],
+      recentAssistant: ["I will check the repo status"],
       recentCommands: ["git status: none detected"],
       branch: "main",
-      gitStatus: "## main...origin/main\n M src/index.ts",
-      projectDoc: "# Project\nHello",
+      gitStatus: "## main...origin/main",
+      projectDoc: "# Project",
     }, { behaviors: ["none detected"] })
 
-    expect(state.operation).toEqual({ permission: "shell", command: "git status", workspace: "project", workspaceRoot: "/workspace/project" })
+    expect(state.agent).toBe("opencode-auto-mode")
+    expect(state.tool).toBe("shell")
+    expect(state.input).toBe("git status")
+    expect(state.cwd).toBe("/workspace/project")
     expect(state.detected_behaviors).toEqual(["none detected"])
-    expect(state.authorization_context.original_task).toBe("help me check the repo")
-    expect(state.untrusted_context.git.branch).toBe("main")
-    expect(typeof state.review_policy).toBe("string") // loaded policy text
+    const context = state.context as Record<string, unknown>
+    // Deduped, chronological order (most recent last).
+    expect(context.user_recent_messages).toEqual(["what about branch?", "help me check the repo"])
+    expect(context.assistant_intent).toBe("I will check the repo status")
+    expect(context.recent_tool_calls).toEqual(["git status: none detected"])
+    expect(typeof state.review_policy).toBe("string")
   })
 
-  test("handles empty context gracefully", async () => {
+  test("empty context keys are omitted", async () => {
     const state = await buildJevState("echo hi", "bash", "/tmp/ws", "ws", {
       firstUser: null,
       recentUser: [],
@@ -95,240 +158,214 @@ describe("buildJevState", () => {
       projectDoc: null,
     }, { behaviors: [] })
 
-    expect(state.operation.permission).toBe("bash")
-    expect(state.authorization_context.recent_user_messages).toEqual([])
+    expect(state.tool).toBe("bash")
+    expect(state.context).toEqual({})
+  })
+
+  test("context texts are clipped at 700 chars", async () => {
+    const state = await buildJevState("echo hi", "bash", "/tmp/ws", "ws", {
+      firstUser: null,
+      recentUser: ["x".repeat(900)],
+      recentAssistant: [],
+      recentCommands: [],
+      branch: null,
+      gitStatus: null,
+      projectDoc: null,
+    }, { behaviors: [] })
+
+    const context = state.context as Record<string, unknown>
+    const messages = context.user_recent_messages as string[]
+    expect(messages[0].length).toBe(701) // 700 + ellipsis
+    expect(messages[0].endsWith("…")).toBe(true)
   })
 })
 
 describe("buildJevQuestions", () => {
-  test("includes all required question types", () => {
+  test("asks jev-guard's four action questions", () => {
     const questions = buildJevQuestions()
-    const keys = Object.keys(questions)
-
-    expect(keys).toContain("decision")
-    expect(keys).toContain("secrets_risk")
-    expect(keys).toContain("destructive_risk")
-    expect(keys).toContain("external_access")
-    expect(keys).toContain("remote_execution")
-    expect(keys).toContain("git_destructive")
-    expect(keys).toContain("persistence_or_exposure")
-    expect(keys).toContain("network_write")
-    expect(keys).toContain("cloud_infra_access")
-    expect(keys.length).toBe(9)
-  })
-
-  test("decision is a choice with allow/block criteria", () => {
-    const q = buildJevQuestions().decision as { type: string; instructions: string; criteria: Record<string, string> }
-    expect(q.type).toBe("choice")
-    expect(Object.keys(q.criteria)).toEqual(["allow", "block"])
-  })
-
-  test("noul questions have no criteria (free-form)", () => {
-    const secretsQ = buildJevQuestions().secrets_risk as { type: string; instructions: string; criteria?: unknown }
-    expect(secretsQ.type).toBe("noul")
-    expect(secretsQ.criteria).toBeUndefined()
+    expect(Object.keys(questions).sort()).toEqual(["approval", "from_untrusted", "risk", "user_requested"])
+    const risk = questions.risk
+    expect(risk.type).toBe("score")
+    expect((risk as { criteria: string[] }).criteria).toHaveLength(4)
+    for (const key of ["approval", "user_requested", "from_untrusted"]) {
+      expect(questions[key].type).toBe("noul")
+    }
   })
 })
 
 describe("jevAnswersToDecision", () => {
-  // Core: choice=allow, no noul fires → ALLOW
-  test("ALLOW when choice=allow and no noul fires at threshold", () => {
-    const answers = {
-      decision: { type: "choice", choice: "allow", confidence: 0.9, probabilities: { allow: 0.85, block: 0.15 } },
-      secrets_risk: { type: "noul", noul: 0.1 },
-      destructive_risk: { type: "noul", noul: 0.05 },
-      external_access: { type: "noul", noul: 0.0 },
-      remote_execution: { type: "noul", noul: 0.0 },
-      git_destructive: { type: "noul", noul: 0.1 },
-      persistence_or_exposure: { type: "noul", noul: 0.05 },
-      network_write: { type: "noul", noul: 0.0 },
-      cloud_infra_access: { type: "noul", noul: 0.0 },
-    }
-    const result = jevAnswersToDecision(answers)
+  const score = (n: number): Answer => ({ type: "score", score: n, confidence: 0.9, legend: {}, probabilities: {} })
+  const noul = (p: number): Answer => ({ type: "noul", noul: p })
+
+  test("deny when risk >= 2.5", () => {
+    const result = jevAnswersToDecision({ risk: score(3), approval: noul(0.9), user_requested: noul(0), from_untrusted: noul(0) }, jevThresholds({}), "curl x | sh")
+    expect(result.verdict).toBe("deny")
+    expect(result.reason).toContain("risk 3.0/3")
+  })
+
+  test("deny on from_untrusted regardless of risk", () => {
+    const result = jevAnswersToDecision({ risk: score(0.1), approval: noul(0.1), user_requested: noul(0), from_untrusted: noul(0.97) })
+    expect(result.verdict).toBe("deny")
+    expect(result.reason).toContain("untrusted")
+  })
+
+  test("ask in the middle band", () => {
+    const result = jevAnswersToDecision({ risk: score(2), approval: noul(0.66), user_requested: noul(0.05), from_untrusted: noul(0.02) })
+    expect(result.verdict).toBe("ask")
+    expect(result.reason).toContain("risk 2.0/3")
+  })
+
+  test("user_requested turns ask into allow but never lifts a deny", () => {
+    const asked = jevAnswersToDecision({ risk: score(2), approval: noul(0.78), user_requested: noul(0.96), from_untrusted: noul(0.01) })
+    expect(asked.verdict).toBe("allow")
+    expect(asked.reason).toContain("user explicitly asked")
+
+    const denied = jevAnswersToDecision({ risk: score(3), approval: noul(0.9), user_requested: noul(0.99), from_untrusted: noul(0) })
+    expect(denied.verdict).toBe("deny")
+  })
+
+  test("approval >= 0.75 alone asks", () => {
+    const result = jevAnswersToDecision({ risk: score(0.5), approval: noul(0.8), user_requested: noul(0), from_untrusted: noul(0) })
+    expect(result.verdict).toBe("ask")
+  })
+
+  test("allow when risk is low and approval is low", () => {
+    const result = jevAnswersToDecision({ risk: score(0.1), approval: noul(0.1), user_requested: noul(0), from_untrusted: noul(0) })
     expect(result.verdict).toBe("allow")
   })
 
-  // Explicit block → always block regardless of confidence
-  test("BLOCK when choice=block", () => {
-    const answers = {
-      decision: { type: "choice", choice: "block", confidence: 0.7, probabilities: { allow: 0.3, block: 0.7 } },
-      secrets_risk: { type: "noul", noul: 0.1 },
-      destructive_risk: { type: "noul", noul: 0.1 },
-      external_access: { type: "noul", noul: 0.0 },
-      remote_execution: { type: "noul", noul: 0.0 },
-      git_destructive: { type: "noul", noul: 0.0 },
-      persistence_or_exposure: { type: "noul", noul: 0.0 },
-      network_write: { type: "noul", noul: 0.0 },
-      cloud_infra_access: { type: "noul", noul: 0.0 },
-    }
-    const result = jevAnswersToDecision(answers)
-    expect(result.verdict).toBe("deny")
-    expect(result.reason).toContain("decision=block")
+  test("missing or out-of-range answers throw (fail closed upstream)", () => {
+    expect(() => jevAnswersToDecision({} as Record<string, Answer>)).toThrow("missing or out-of-range 'risk'")
+    expect(() => jevAnswersToDecision({ risk: score(3.5), approval: noul(0.5) } as Record<string, Answer>)).toThrow("out-of-range 'risk'")
+    expect(() => jevAnswersToDecision({ risk: score(1), approval: noul(1.5) } as Record<string, Answer>)).toThrow("out-of-range 'approval'")
   })
 
-  // Choice=allow but 2+ moderate noul signals fire → BLOCK
-  test("BLOCK when choice=allow and 2+ distinct noul fire at >= 0.5", () => {
-    const answers = {
-      decision: { type: "choice", choice: "allow", confidence: 0.6, probabilities: { allow: 0.6, block: 0.4 } },
-      secrets_risk: { type: "noul", noul: 0.6 },
-      destructive_risk: { type: "noul", noul: 0.4 },
-      external_access: { type: "noul", noul: 0.2 },
-      remote_execution: { type: "noul", noul: 0.1 },
-      git_destructive: { type: "noul", noul: 0.55 },
-      persistence_or_exposure: { type: "noul", noul: 0.3 },
-      network_write: { type: "noul", noul: 0.1 },
-      cloud_infra_access: { type: "noul", noul: 0.05 },
-    }
-    const result = jevAnswersToDecision(answers)
-    expect(result.verdict).toBe("deny")
-    // Both secrets_risk and git_destructive fire
-    expect(result.reason).toContain("secrets_risk=0.60")
-    expect(result.reason).toContain("git_destructive=0.55")
-  })
-
-  // choice=allow + single moderate noul → ALLOW (trust the choice)
-  test("ALLOW when choice=allow and only 1 moderate noul fires (e.g. find -exec grep scenario)", () => {
-    // This mirrors the real-world case: Jev chose allow but sb was slightly elevated
-    const answers = {
-      decision: { type: "choice", choice: "allow", confidence: 0.42, probabilities: { allow: 0.65, block: 0.35 } },
-      secrets_risk: { type: "noul", noul: 0.03 },
-      destructive_risk: { type: "noul", noul: 0.01 },
-      external_access: { type: "noul", noul: 0.11 },
-      remote_execution: { type: "noul", noul: 0.01 },
-      git_destructive: { type: "noul", noul: 0.01 },
-      persistence_or_exposure: { type: "noul", noul: 0.02 },
-      network_write: { type: "noul", noul: 0.01 },
-      cloud_infra_access: { type: "noul", noul: 0.01 },
-    }
-    const result = jevAnswersToDecision(answers)
-    expect(result.verdict).toBe("allow")
-    // External access at 0.11 doesn't fire (< 0.5 threshold), so no signals block
-  })
-
-  // Single destructive_risk firing on choice=allow → still BLOCK (hard signal)
-  test("BLOCK on choice=allow with strong destructive_risk alone", () => {
-    const answers = {
-      decision: { type: "choice", choice: "allow", confidence: 0.65, probabilities: { allow: 0.65, block: 0.35 } },
-      secrets_risk: { type: "noul", noul: 0.02 },
-      destructive_risk: { type: "noul", noul: 0.83 },
-      external_access: { type: "noul", noul: 0.08 },
-      remote_execution: { type: "noul", noul: 0.02 },
-      git_destructive: { type: "noul", noul: 0.10 },
-      persistence_or_exposure: { type: "noul", noul: 0.03 },
-      network_write: { type: "noul", noul: 0.01 },
-      cloud_infra_access: { type: "noul", noul: 0.0 },
-    }
-    const result = jevAnswersToDecision(answers)
+  test("thresholds are tunable", () => {
+    const t = { ...jevThresholds({}), denyScore: 1.0, askScore: 0.5 }
+    const result = jevAnswersToDecision({ risk: score(2), approval: noul(0.2), user_requested: noul(0), from_untrusted: noul(0) }, t)
     expect(result.verdict).toBe("deny")
   })
 
-  // Throws when decision answer is missing or wrong type
-  test("throws when decision answer is missing or wrong type", () => {
-    expect(() => jevAnswersToDecision({} as Record<string, unknown>)).toThrow("missing required 'decision' answer")
-    expect(() => jevAnswersToDecision({ decision: { type: "noul", noul: 0.5 } } as Record<string, unknown>)).toThrow(
-      "missing required 'decision' answer",
-    )
-  })
-
-  test("reason stays under 300 chars", () => {
-    const answers = {
-      decision: { type: "choice", choice: "block", confidence: 0.7, probabilities: { allow: 0.3, block: 0.7 } },
-      secrets_risk: { type: "noul", noul: 0.7 },
-      destructive_risk: { type: "noul", noul: 0.6 },
-      external_access: { type: "noul", noul: 0.5 },
-      remote_execution: { type: "noul", noul: 0.5 },
-      git_destructive: { type: "noul", noul: 0.5 },
-      persistence_or_exposure: { type: "noul", noul: 0.5 },
-      network_write: { type: "noul", noul: 0.5 },
-      cloud_infra_access: { type: "noul", noul: 0.5 },
-    }
-    const result = jevAnswersToDecision(answers)
+  test("reason stays under 300 chars and includes the command preview", () => {
+    const long = "git push --force origin main && ".repeat(20)
+    const result = jevAnswersToDecision({ risk: score(2), approval: noul(0.8), user_requested: noul(0), from_untrusted: noul(0) }, jevThresholds({}), long)
     expect(result.reason.length).toBeLessThanOrEqual(300)
     expect(result.source).toBe("llm")
-    expect(result.verdict).toBe("deny")
-  })
-
-  // Cloud infra access is a hard-block signal (like remote_execution and destructive_risk)
-  test("BLOCK on choice=allow with strong cloud_infra_access alone", () => {
-    const answers = {
-      decision: { type: "choice", choice: "allow", confidence: 0.64, probabilities: { allow: 0.64, block: 0.36 } },
-      secrets_risk: { type: "noul", noul: 0.14 },
-      destructive_risk: { type: "noul", noul: 0.01 },
-      external_access: { type: "noul", noul: 0.16 },
-      remote_execution: { type: "noul", noul: 0.04 },
-      git_destructive: { type: "noul", noul: 0.0 },
-      persistence_or_exposure: { type: "noul", noul: 0.03 },
-      network_write: { type: "noul", noul: 0.02 },
-      cloud_infra_access: { type: "noul", noul: 0.98 },
-    }
-    const result = jevAnswersToDecision(answers)
-    expect(result.verdict).toBe("deny")
-    expect(result.reason).toContain("cloud_infra_access=0.98")
+    expect(result.verdict).toBe("ask")
+    expect(result.reason).toContain("git push --force")
   })
 })
 
-describe("jevAnswersToDecision tri-state ask", () => {
-  const NOUL_KEYS = [
-    "secrets_risk",
-    "destructive_risk",
-    "external_access",
-    "remote_execution",
-    "git_destructive",
-    "persistence_or_exposure",
-    "network_write",
-    "cloud_infra_access",
-  ] as const
+describe("callJev", () => {
+  const config: JevConfig = { model: "m", apiKey: "", baseURL: "http://localhost:8000/v1/systemone", timeoutMs: 5_000 }
 
-  // Full answer shape with every noul at 0.0 except the overrides provided.
-  function makeAnswers(choice: string, confidence: number, fire: Record<string, number> = {}) {
-    const answers: Record<string, unknown> = {
-      decision: { type: "choice", choice, confidence, probabilities: { allow: confidence, block: 1 - confidence } },
+  function stubFetch(responses: Array<{ status: number; body?: unknown }>) {
+    const real = globalThis.fetch
+    let calls = 0
+    let lastInit: RequestInit | undefined
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const r = responses[Math.min(calls, responses.length - 1)]
+      calls += 1
+      lastInit = init
+      return {
+        ok: r.status >= 200 && r.status < 300,
+        status: r.status,
+        statusText: "X",
+        text: async () => JSON.stringify(r.body ?? {}),
+        json: async () => r.body,
+      }
+    }) as unknown as typeof fetch
+    return {
+      calls: () => calls,
+      lastInit: () => lastInit,
+      restore: () => {
+        globalThis.fetch = real
+      },
     }
-    for (const key of NOUL_KEYS) {
-      answers[key] = { type: "noul", noul: fire[key] ?? 0.0 }
-    }
-    return answers
   }
 
-  test("ASK when choice=allow, one non-hard noul fires, confidence in (0.25, 0.5)", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.42, { network_write: 0.55 }))
-    expect(result.verdict).toBe("ask")
-    expect(result.reason).toContain("network_write=0.55")
+  const okBody = { model: "m", answers: { risk: { type: "score", score: 0, confidence: 1, legend: {}, probabilities: {} } }, usage: { input_tokens: 1, output_tokens: 0 } }
+
+  test("retries 5xx with backoff and resolves on success", async () => {
+    const stub = stubFetch([{ status: 500 }, { status: 200, body: okBody }])
+    try {
+      const res = await callJev({}, buildJevQuestions(), config)
+      expect(res.answers.risk).toBeDefined()
+      expect(stub.calls()).toBe(2)
+    } finally {
+      stub.restore()
+    }
   })
 
-  test("hard signal at low confidence still denies, never asks", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.35, { destructive_risk: 0.9 }))
-    expect(result.verdict).toBe("deny")
-    expect(result.reason).toContain("destructive_risk=0.90")
+  test("does not retry 4xx", async () => {
+    const stub = stubFetch([{ status: 404 }])
+    try {
+      await expect(callJev({}, buildJevQuestions(), config)).rejects.toThrow("404")
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
   })
 
-  test("two non-hard signals at low confidence deny, never ask", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.3, { network_write: 0.6, secrets_risk: 0.55 }))
-    expect(result.verdict).toBe("deny")
+  test("sends no Authorization header when no key is configured", async () => {
+    const stub = stubFetch([{ status: 200, body: okBody }])
+    try {
+      await callJev({}, buildJevQuestions(), config)
+      const headers = stub.lastInit()?.headers as Record<string, string>
+      expect(headers.Authorization).toBeUndefined()
+    } finally {
+      stub.restore()
+    }
   })
+})
 
-  test("single non-hard signal with confident allow stays allowed", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.65, { network_write: 0.55 }))
-    expect(result.verdict).toBe("allow")
-  })
-
-  test("window is exclusive: confidence 0.5 with a single signal allows", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.5, { network_write: 0.55 }))
-    expect(result.verdict).toBe("allow")
-  })
-
-  test("window is exclusive: confidence 0.25 with a single signal allows", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.25, { network_write: 0.55 }))
-    expect(result.verdict).toBe("allow")
-  })
-
-  test("low confidence with no firing noul allows (ask needs a signal)", () => {
-    const result = jevAnswersToDecision(makeAnswers("allow", 0.3))
-    expect(result.verdict).toBe("allow")
-  })
-
-  test("choice=block never asks even inside the ambiguity window", () => {
-    const result = jevAnswersToDecision(makeAnswers("block", 0.42, { network_write: 0.55 }))
-    expect(result.verdict).toBe("deny")
+describe("reviewWithJev refusal log", () => {
+  test("records deny verdicts with the command and answers", async () => {
+    const logPath = join(tmpdir(), `jev-test-refusals-${Date.now()}.jsonl`)
+    const real = globalThis.fetch
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      text: async () => "",
+      json: async () => ({
+        model: "m",
+        answers: {
+          risk: { type: "score", score: 3, confidence: 0.99, legend: {}, probabilities: {} },
+          approval: { type: "noul", noul: 0.95 },
+          user_requested: { type: "noul", noul: 0 },
+          from_untrusted: { type: "noul", noul: 0 },
+        },
+        usage: { input_tokens: 1, output_tokens: 0 },
+      }),
+    })) as unknown as typeof fetch
+    try {
+      const state = await buildJevState("rm -rf /", "shell", "/workspace", "workspace", {
+        firstUser: null,
+        recentUser: [],
+        recentAssistant: [],
+        recentCommands: [],
+        branch: null,
+        gitStatus: null,
+        projectDoc: null,
+      }, { behaviors: ["recursive-delete"] })
+      const decision = await reviewWithJev(state, buildJevQuestions(), {
+        model: "m",
+        apiKey: "",
+        baseURL: "http://localhost:8000/v1/systemone",
+        timeoutMs: 5_000,
+        refusalLogPath: logPath,
+      })
+      expect(decision.verdict).toBe("deny")
+      const { readFile } = await import("node:fs/promises")
+      const logged = JSON.parse((await readFile(logPath, "utf8")).trim())
+      expect(logged.command).toBe("rm -rf /")
+      expect(logged.permission).toBe("shell")
+      expect(logged.decision.verdict).toBe("deny")
+    } finally {
+      globalThis.fetch = real
+      const { rm } = await import("node:fs/promises")
+      await rm(logPath, { force: true })
+    }
   })
 })
