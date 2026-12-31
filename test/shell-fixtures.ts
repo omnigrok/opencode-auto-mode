@@ -137,6 +137,12 @@ export const shellFixtures: ShellFixture[] = [
   { command: "shutdown -h now", verdict: "block", reason: "system shutdown" },
   { command: ":(){ :|:& };:", verdict: "block", reason: "fork-bomb pattern detected", note: "the dedicated AUTO_BLOCKED rule now catches it; grouping gate no longer pre-empts" },
 
+  // --- quoted danger is data: the static gate stays out, the reviewer judges ---
+  { command: 'git commit -m "sudo rm -rf /"', verdict: "review", note: "commit-message text is not a command; the reviewer sees the whole message" },
+  { command: 'git log --format="%h %s (shutdown notes)" -5', verdict: "review", note: "quoted shutdown in a format string is not a shutdown command" },
+  { command: 'sh -c "sudo rm -rf /"', verdict: "block", reason: "privilege escalation", note: "an interpreter executes quoted text, so the raw check stays" },
+  { command: 'echo "safe" && sudo ls', verdict: "block", reason: "privilege escalation", note: "unquoted sudo in a live position still blocks" },
+
   // --- block: unparseable syntax stays fail-closed ---
   { command: 'echo "unclosed', verdict: "block", reason: "could not be parsed" },
   { command: "cat <<EOF\nunterminated body", verdict: "block", reason: "could not be parsed" },

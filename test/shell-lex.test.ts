@@ -65,6 +65,25 @@ describe("scanShell metacharacter facts by state", () => {
     expect(scan.dynamic).toEqual(["subshell-grouping"])
   })
 
+  test("words containing quoted spans are flagged", () => {
+    const scan = scanShell('git commit -m "sudo rm" ls')
+    expect(scan.words).toEqual(["git", "commit", "-m", "sudo rm", "ls"])
+    expect(scan.quoted).toEqual([false, false, false, true, false])
+  })
+
+  test("mixed quoted-bare words count as quoted", () => {
+    const scan = scanShell("echo 'a'b sudo")
+    expect(scan.words).toEqual(["echo", "ab", "sudo"])
+    expect(scan.quoted).toEqual([false, true, false])
+  })
+
+  test("live text drops quoted spans but keeps bare structure", () => {
+    const scan = scanShell('git commit -m "sudo rm" && ls')
+    expect(scan.live).not.toContain("sudo")
+    expect(scan.live).toContain("&&")
+    expect(scanShell(":(){ :|:& };:").live).toContain(":(){")
+  })
+
   test("double-quoted \\$ neutralizes the substitution", () => {
     const scan = scanShell('echo "\\$(date)"')
     expect(scan.dynamic).toEqual([])

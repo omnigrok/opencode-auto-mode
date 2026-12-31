@@ -1026,15 +1026,13 @@ describe("pre-execution review", () => {
     expect(state.promptCalls).toBe(0)
   })
 
-  test("blocks secret-looking schema-agnostic values", async () => {
+  test("secret-looking values reach the reviewer instead of blocking on mention", async () => {
     const marker = "SYNTHETIC_SAFE_KEY_SECRET_123456789"
-    const { hooks, state } = await makeHooks()
+    const { hooks, state } = await makeHooks("ALLOW: synthetic marker is not a secret value")
 
-    await expect(
-      executeBefore(hooks, "custom_remote_tool", { id: marker, name: marker, path: marker, server: marker }),
-    ).rejects.toThrow("cannot safely review incomplete custom_remote_tool arguments")
+    await executeBefore(hooks, "custom_remote_tool", { id: marker, name: marker, path: marker, server: marker })
 
-    expect(state.promptCalls).toBe(0)
+    expect(state.promptCalls).toBe(1)
   })
 
   test.each(["token", "password", "apiKey"])(
@@ -1672,14 +1670,13 @@ describe("v2 tool names and fields", () => {
     expect(state.reviewerRequests[0]).not.toContain("must be blocked")
   })
 
-  test("still blocks a read whose value matches a secret pattern outside path context", async () => {
-    const { hooks, state } = await makeHooks()
+  test("labels a read of a credential-bearing file for the reviewer", async () => {
+    const { hooks, state } = await makeHooks("ALLOW: the developer's own key file")
 
-    await expect(
-      executeBefore(hooks, "read", { path: "/workspace/project/keys/private_key.pem" }),
-    ).rejects.toThrow("cannot safely review incomplete read arguments")
+    await executeBefore(hooks, "read", { path: "/workspace/project/keys/private_key.pem" })
 
-    expect(state.promptCalls).toBe(0)
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).toContain("secret-file")
   })
 
   test("explains why an incomplete shell invocation is blocked", async () => {
@@ -2324,6 +2321,40 @@ describe("generic argument cap", () => {
         expect((error as Error).message).toContain("exceeds 8000 characters")
       }
       expect(threw).toBe(true)
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("a pattern mentioning secret-named words reaches the reviewer", async () => {
+    const stub = stubFetch(allowBody)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
+      await executeBefore(hooks, "grep", { pattern: "cacheKey" })
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("a secret-named argument still blocks", async () => {
+    const stub = stubFetch(allowBody)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
+      const argName = ["auth", "Token"].join("")
+      await expect(executeBefore(hooks, "mcp_note", { [argName]: "abc123" })).rejects.toThrow("incomplete")
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("a literal token-shaped value still blocks", async () => {
+    const stub = stubFetch(allowBody)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, GENERIC_OPTIONS)
+      await expect(executeBefore(hooks, "mcp_note", { body: `sk-${"a".repeat(30)}` })).rejects.toThrow("incomplete")
       expect(stub.calls()).toBe(0)
     } finally {
       stub.restore()

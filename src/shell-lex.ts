@@ -11,6 +11,8 @@ export type DynamicKind =
 
 export type ShellScan = {
   words: string[] // for path mining and gitArguments; quote chars and shell-meaningless escapes resolved
+  quoted: boolean[] // parallel to words; true when the word contains a quoted span — its text is data, not syntax
+  live: string // command text with quoted spans and heredoc bodies removed; structure (parens, ;, |) preserved
   dynamic: DynamicKind[] // de-duplicated; empty = nothing here can execute code
   ambiguous: boolean // unbalanced quote, unterminated heredoc, trailing \ at EOF, malformed heredoc delimiter
 }
@@ -57,14 +59,24 @@ function parseHeredocDelimiter(command: string, index: number): { heredoc: Pendi
 
 export function scanShell(command: string): ShellScan {
   const words: string[] = []
+  const quotedFlags: boolean[] = []
   const dynamic = new Set<DynamicKind>()
   let ambiguous = false
   let current = ""
+  let currentQuoted = false
+  let live = ""
   let mode: "bare" | "single" | "double" = "bare"
   const pending: PendingHeredoc[] = []
   let body: PendingHeredoc | null = null
   let bodyLine = ""
-  const flush = () => { if (current) { words.push(current); current = "" } }
+  const flush = () => {
+    if (current) {
+      words.push(current)
+      quotedFlags.push(currentQuoted)
+      current = ""
+      currentQuoted = false
+    }
+  }
 
   let i = 0
   while (i < command.length) {
@@ -125,37 +137,41 @@ export function scanShell(command: string): ShellScan {
     }
 
     // bare
-    if (char === "'") { mode = "single"; i += 1; continue }
-    if (char === '"') { mode = "double"; i += 1; continue }
+    if (char === "'") { mode = "single"; currentQuoted = true; i += 1; continue }
+    if (char === '"') { mode = "double"; currentQuoted = true; i += 1; continue }
     if (char === "\\") {
       const next = command[i + 1]
       if (next === undefined) { ambiguous = true; i += 1; continue }
       current += next
+      live += next
       i += 2
       continue
     }
-    if (char === "`") { dynamic.add("backticks"); current += char; i += 1; continue }
-    if (char === "$" && command[i + 1] === "(") { dynamic.add("command-substitution"); current += "$("; i += 2; continue }
-    if ((char === "<" || char === ">") && command[i + 1] === "(") { dynamic.add("process-substitution"); current += `${char}(`; i += 2; continue }
+    if (char === "`") { dynamic.add("backticks"); current += char; live += char; i += 1; continue }
+    if (char === "$" && command[i + 1] === "(") { dynamic.add("command-substitution"); current += "$("; live += "$("; i += 2; continue }
+    if ((char === "<" || char === ">") && command[i + 1] === "(") { dynamic.add("process-substitution"); current += `${char}(`; live += `${char}(`; i += 2; continue }
     if (char === "<" && command[i + 1] === "<") {
-      if (command[i + 2] === "<") { current += "<<<"; i += 3; continue }
+      if (command[i + 2] === "<") { current += "<<<"; live += "<<<"; i += 3; continue }
       flush()
+      live += "<<"
       const parsed = parseHeredocDelimiter(command, i + 2)
       if ("heredoc" in parsed) pending.push(parsed.heredoc)
       else ambiguous = true
       i = parsed.next
       continue
     }
-    if (char === "(") { dynamic.add("subshell-grouping"); flush(); i += 1; continue }
-    if (char === ")") { flush(); i += 1; continue }
+    if (char === "(") { dynamic.add("subshell-grouping"); flush(); live += "("; i += 1; continue }
+    if (char === ")") { flush(); live += ")"; i += 1; continue }
     if (char === "\n") {
       flush()
+      live += "\n"
       if (pending.length > 0) { body = pending.shift() as PendingHeredoc; bodyLine = "" }
       i += 1
       continue
     }
-    if (FLUSH.test(char)) { flush(); i += 1; continue }
+    if (FLUSH.test(char)) { flush(); live += char; i += 1; continue }
     current += char
+    live += char
     i += 1
   }
 
@@ -168,5 +184,5 @@ export function scanShell(command: string): ShellScan {
     if (candidate === body.delimiter) body = null
   }
   if (body !== null || pending.length > 0) ambiguous = true
-  return { words, dynamic: [...dynamic], ambiguous }
+  return { words, quoted: quotedFlags, live, dynamic: [...dynamic], ambiguous }
 }

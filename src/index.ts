@@ -132,11 +132,8 @@ function fileTargetOf(args: Record<string, unknown>): string | null {
 
 // "private" catches identifiers like `private_key`, but on macOS/BSD it is also
 // a filesystem prefix (/private/var, /private/tmp) used for ordinary temp
-// files. Ignore that path context in value-level pattern checks; identifier-
-// level checks (keys, assignments, options) are unchanged.
-function valueHasSecretPattern(value: string): boolean {
-  return SECRET_NAME.test(value.replace(/\/private\//g, "/"))
-}
+// files. Value-level checks rely on redactSecrets (assignments and literal
+// token shapes) plus CODE_ENV_SECRET instead of bare word mentions.
 
 type RedactedProjection = { text: string; incomplete: boolean }
 
@@ -242,6 +239,11 @@ const AUTO_BLOCKED: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\b(Stop-Computer|Restart-Computer|diskpart)\b/i, reason: "destructive Windows system command detected" },
   { pattern: /(^|[;&|]\s*)format\s+\w:/i, reason: "disk formatting command detected" },
 ]
+
+// Quoted text is data, not commands — but an interpreter invocation can execute
+// it, so those commands keep the raw-text check as well.
+const INTERPRETER_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|fish|python3?|node|deno|bun|perl|ruby|php|eval)(?:\s|$)/
+const EXEC_FLAG_RE = /(?:^|\s)(?:-c|-e|--command|--eval)(?:\s|$)/
 
 type Analysis = { behaviors: string[]; hardBlockReason?: string }
 type PathInspection = { external: boolean; ambiguous: boolean; targets: Array<{ input: string; canonical: string }> }
@@ -473,7 +475,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
       if (key === "url" || key === "uri") { const p = redactUrl(value); if (p.incomplete) reasons.push(`${key} URL contains hidden or secret values`); return p.text }
       const r = redactSecrets(value)
       if (r !== value) { reasons.push(`${key || "argument"} contains a value that had to be redacted`); return `[redacted ${value.length} characters; invocation must be blocked]` }
-      if (valueHasSecretPattern(value)) { reasons.push(`${key || "argument"} matches a secret pattern`); return `[redacted ${value.length} characters; invocation must be blocked]` }
+      if (CODE_ENV_SECRET.test(value)) { reasons.push(`${key || "argument"} reads a secret-named environment variable`); return `[redacted ${value.length} characters; invocation must be blocked]` }
       if (value.length > 8_000) reasons.push(`${key || "argument"} exceeds 8000 characters`)
       return truncate(r, 8_000)
     }
@@ -499,10 +501,16 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
   return serializedInvocation(`${tool} ${truncate(encoded, 8_000)} canonicalPaths=${JSON.stringify(pt.targets)}`, reasons)
 }
 
+// Credential-bearing file shapes. A label, not a block: the reviewer judges
+// with an explicit flag instead of a vocabulary mention hard-blocking.
+const SECRET_FILE_RE = /(^|\/)(id_[rd]sa(?:\.pub)?|[^/\s]*\.(?:pem|p12|pfx|key|ppk)|\.env(?:\.[A-Za-z0-9]+)?|[^/\s]*credentials[^/\s]*|\.npmrc|\.netrc|\.pypirc|\.git-credentials)$/i
+
 function analyzeTool(tool: string, args: Record<string, unknown>): Analysis {
   if (SHELL_TOOL_NAMES.has(tool)) return analyzeCommand(typeof args.command === "string" ? args.command : "")
   const behaviors = [`tool-call: invokes the ${tool} tool`]
   if (/(edit|write|patch|create|update|delete|remove|transition|comment|worklog|link)/i.test(tool)) behaviors.push("mutation: the tool name indicates a state-changing operation")
+  const target = fileTargetOf(args)
+  if (target && SECRET_FILE_RE.test(target)) behaviors.push("secret-file: the target path is a credential-bearing file")
   return { behaviors }
 }
 
@@ -710,7 +718,15 @@ function analyzeCommand(command: string): Analysis {
   }
   // Syntax the shell itself could not parse cannot be reviewed either.
   if (scan.ambiguous) return { behaviors: [], hardBlockReason: "shell quoting or heredoc could not be parsed" }
-  for (const blocked of AUTO_BLOCKED) { if (blocked.pattern.test(command)) return { behaviors: [], hardBlockReason: blocked.reason } }
+  // Quoted spans are data: dangerous-looking text inside quotes (commit
+  // messages, grep patterns) must not hard-block. Check the live text (quotes
+  // and heredoc bodies removed); when an interpreter could execute quoted
+  // text, check the raw command too.
+  const interpreterInvoked = INTERPRETER_RE.test(scan.live) && EXEC_FLAG_RE.test(scan.live)
+  const blocked =
+    AUTO_BLOCKED.find((b) => b.pattern.test(scan.live)) ??
+    (interpreterInvoked ? AUTO_BLOCKED.find((b) => b.pattern.test(command)) : undefined)
+  if (blocked) return { behaviors: [], hardBlockReason: blocked.reason }
   const behaviors: string[] = []
   const git = gitArguments(scan.words)
   if (git?.subcommand === "push" && git.args.some((arg) => arg === "-f" || arg === "--force" || arg === "--force-if-includes" || arg.startsWith("--force-with-lease") || (arg.startsWith("+") && arg.length > 1))) behaviors.push("force-push: overwrites remote Git history")
@@ -721,6 +737,7 @@ function analyzeCommand(command: string): Analysis {
   if (/\brm\s+(?:-[^\s]*[rR][^\s]*|--recursive)\b/.test(command)) behaviors.push("recursive-delete: recursively deletes files or directories")
   if (/\b(curl|wget|fetch)\s+[^\n]*\|\s*(sh|bash|zsh|powershell|pwsh)\b/i.test(command)) behaviors.push("remote-shell: executes downloaded content")
   if (/\bRemove-Item\s+[^\n]*-(Recurse|Force)\b/i.test(command) || /(^|[;&|]\s*)(del|erase)\s+/i.test(command) || /(^|[;&|]\s*)(rmdir|rd)\s+[^\n]*\/s\b/i.test(command)) behaviors.push("recursive-delete: recursively deletes files or directories")
+  if (SECRET_FILE_RE.test(command)) behaviors.push("secret-file: the command touches a credential-bearing file")
   const envNames = [...new Set([...command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)].map((m) => m[1] ?? ""))].filter(Boolean)
   if (envNames.length > 0) {
     if (SECRET_ENV_VAR.test(command)) behaviors.push("secret-expansion: expands a secret-looking environment variable")
