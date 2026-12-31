@@ -6,7 +6,7 @@
 
 import { readFile, appendFile } from "node:fs/promises"
 import { BlockList, isIPv4 } from "node:net"
-import { join } from "node:path"
+import { isAbsolute, join, relative } from "node:path"
 
 export type JevConfig = {
   model: string
@@ -37,6 +37,8 @@ export type RefusalLogEntry = {
   decision: ReviewDecision
   /** Decision-rule conditions that fired (e.g. "p3_mass"); absent on entries logged before this field existed. */
   flags?: string[]
+  /** File target for edit/write invocations, for per-file shape stats. */
+  target?: string
 }
 
 export type JevThresholds = {
@@ -555,6 +557,7 @@ type ReviewLogEntry = {
   workspace?: string
   behaviors?: string[]
   decision?: { verdict?: string }
+  target?: string
 }
 
 function splitWords(command: string): Set<string> {
@@ -579,6 +582,40 @@ function commandSignature(command: string): string {
   const words = command.trim().split(/\s+/)
   const first = words[0] ?? ""
   return first === "git" ? `git ${words[1] ?? ""}`.trim() : first
+}
+
+// File tools whose invocation targets a single file. Their shape signature
+// keys on the target so per-file edit bursts stay distinguishable from
+// edits spread across many files; reads are not a T9 signal.
+const FILE_TARGET_TOOLS = new Set(["edit", "write"])
+
+// The serialized edit/write invocation carries the target under "filePath"
+// (serializeFileContentTool normalizes both argument spellings to that key).
+function filePathTarget(input: string): string | null {
+  const m = /"filePath"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)
+  if (!m) return null
+  try {
+    return JSON.parse(`"${m[1]}"`)
+  } catch {
+    return null
+  }
+}
+
+// Shape signature for repetition stats: file tools key on the target path
+// (relative to the workspace when inside it); everything else on the
+// command's first word.
+function entryShapeSignature(entry: ReviewLogEntry): string {
+  const target = entry.target
+  if (target) {
+    const tool = entry.permission ?? "tool"
+    const workspace = entry.workspace ?? ""
+    if (workspace) {
+      const rel = relative(workspace, target)
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return `${tool} ${rel}`
+    }
+    return `${tool} ${target}`
+  }
+  return commandSignature(String(entry.command ?? ""))
 }
 
 // T9 substrate: deterministic facts about this workspace's review history.
@@ -666,7 +703,7 @@ export async function summarizeReviewPattern(
   let runSignature = ""
   let runLength = 0
   for (const entry of window) {
-    const sig = commandSignature(String(entry.command ?? ""))
+    const sig = entryShapeSignature(entry)
     shapeStats[sig] ??= { total: 0, consecutiveAllows: 0 }
     shapeStats[sig].total++
     const isAllow = entry.decision?.verdict === "allow"
@@ -704,15 +741,17 @@ export async function reviewWithJev(
   const decision = jevAnswersToDecision(response.answers, jevThresholds(), String(oper.input ?? ""))
   // Log every verdict, allows included: the log is the review history the
   // signal above reads, and the basis for the planned denial-pattern analysis.
+  const tool = String(oper.tool ?? "")
   await logRefusal({
     timestamp: new Date().toISOString(),
     command: String(oper.input ?? ""),
-    permission: String(oper.tool ?? ""),
+    permission: tool,
     workspace: String(oper.cwd ?? ""),
     behaviors: Array.isArray(oper.detected_behaviors) ? (oper.detected_behaviors as string[]) : [],
     answers: response.answers,
     decision,
     flags: decision.flags,
+    target: FILE_TARGET_TOOLS.has(tool) ? (filePathTarget(String(oper.input ?? "")) ?? undefined) : undefined,
   }, config)
   return decision
 }

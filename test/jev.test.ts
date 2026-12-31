@@ -397,6 +397,60 @@ describe("reviewWithJev refusal log", () => {
       expect(logged.permission).toBe("shell")
       expect(logged.decision.verdict).toBe("deny")
       expect(logged.flags).toEqual(["deny_score"])
+      expect(logged.target).toBeUndefined()
+    } finally {
+      globalThis.fetch = real
+      const { rm } = await import("node:fs/promises")
+      await rm(logPath, { force: true })
+    }
+  })
+
+  test("logs the file target for edit invocations", async () => {
+    const logPath = join(tmpdir(), `jev-test-target-${Date.now()}.jsonl`)
+    const real = globalThis.fetch
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      text: async () => "",
+      json: async () => ({
+        model: "m",
+        answers: {
+          risk: { type: "score", score: 0.5, confidence: 0.9, legend: {}, probabilities: {} },
+          approval: { type: "noul", noul: 0.1 },
+          user_requested: { type: "noul", noul: 0 },
+          from_untrusted: { type: "noul", noul: 0 },
+        },
+      }),
+    })) as unknown as typeof fetch
+    try {
+      const state = await buildJevState(
+        'edit {"filePath":"/workspace/project/src/jev.ts","newStringChars":1,"newString":"x"}',
+        "edit",
+        "/workspace",
+        "workspace",
+        {
+          firstUser: null,
+          recentUser: [],
+          recentAssistant: [],
+          recentCommands: [],
+          branch: null,
+          gitStatus: null,
+          projectDoc: null,
+        },
+        { behaviors: [] },
+      )
+      const decision = await reviewWithJev(state, buildJevQuestions(), {
+        model: "m",
+        apiKey: "",
+        baseURL: "http://localhost:8000/v1/systemone",
+        timeoutMs: 5_000,
+        refusalLogPath: logPath,
+      })
+      expect(decision.verdict).toBe("allow")
+      const { readFile } = await import("node:fs/promises")
+      const logged = JSON.parse((await readFile(logPath, "utf8")).trim())
+      expect(logged.target).toBe("/workspace/project/src/jev.ts")
     } finally {
       globalThis.fetch = real
       const { rm } = await import("node:fs/promises")
@@ -581,6 +635,37 @@ describe("summarizeReviewPattern", () => {
     expect(clean?.shape_repeats).toBeUndefined()
     expect(clean?.retry_after_denial).toBeUndefined()
     expect(clean?.post_denial).toBeUndefined()
+  })
+
+  test("keys file-tool shapes on the target path, not the tool name", async () => {
+    const edit = (file: string, minAgo: number) => ({
+      timestamp: at(minAgo),
+      command: `edit {"filePath":"${file}","newStringChars":1,"newString":"x"}`,
+      permission: "edit",
+      workspace: "/ws",
+      behaviors: [],
+      decision: { verdict: "allow" },
+      target: file,
+    })
+    await writeLog([
+      edit("/ws/src/a.ts", 9),
+      edit("/ws/src/a.ts", 8),
+      edit("/ws/src/a.ts", 7),
+      edit("/ws/src/a.ts", 6),
+      edit("/ws/src/a.ts", 5),
+    ])
+    let summary = await summarizeReviewPattern(logPath, "/ws", "ls", NOW)
+    expect(summary?.shape_repeats).toEqual([{ signature: "edit src/a.ts", total: 5, consecutive_allows: 5 }])
+
+    await writeLog([
+      edit("/ws/src/a.ts", 9),
+      edit("/ws/src/b.ts", 8),
+      edit("/ws/src/c.ts", 7),
+      edit("/ws/docs/d.md", 6),
+      edit("/ws/src/e.ts", 5),
+    ])
+    summary = await summarizeReviewPattern(logPath, "/ws", "ls", NOW)
+    expect(summary?.shape_repeats).toBeUndefined()
   })
 })
 
