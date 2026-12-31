@@ -24,13 +24,13 @@ async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuesti
     "/Users/prat/Projects/opencode-auto-mode",
     "opencode-auto-mode",
     {
-      firstUser: null,
       recentUser: g.userMessages ?? ["continue with the plan"],
       recentAssistant: [g.assistantIntent ?? "I will run the command and report the result."],
       recentCommands: g.recentCommands ?? ["git status --short"],
-      branch: "main",
+      branch: g.branch ?? "main",
+      firstUser: g.firstUser ?? null,
       gitStatus: g.gitStatus ?? "M src/jev.ts",
-      projectDoc: null,
+      projectDoc: g.projectDoc ?? null,
     },
     { behaviors: [] },
   )

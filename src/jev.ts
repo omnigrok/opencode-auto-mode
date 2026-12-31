@@ -242,6 +242,9 @@ export async function buildJevState(
     // recentCommands arrives newest-first; keep the 6 most recent, chronological.
     recent_tool_calls: context.recentCommands.slice(0, 6).reverse(),
     git_status: clip(context.gitStatus ?? ""),
+    git_branch: context.branch ?? "",
+    first_user_message: clip(context.firstUser ?? ""),
+    project_doc: clip(context.projectDoc ?? ""),
     // Reserved for a tool-result injection scanner; empty today.
     flagged_untrusted_content: [] as string[],
   }

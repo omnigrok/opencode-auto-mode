@@ -145,6 +145,8 @@ describe("buildJevState", () => {
     expect(context.user_recent_messages).toEqual(["what about branch?", "help me check the repo"])
     expect(context.assistant_intent).toBe("I will check the repo status")
     expect(context.recent_tool_calls).toEqual(["git status: none detected"])
+    expect(context.git_branch).toBe("main")
+    expect(context.git_status).toBe("## main...origin/main")
     expect(typeof state.review_policy).toBe("string")
   })
 
