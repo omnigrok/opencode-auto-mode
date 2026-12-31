@@ -132,6 +132,7 @@ describe("buildJevState", () => {
       recentCommands: ["git status: none detected"],
       branch: "main",
       gitStatus: "## main...origin/main",
+      unpushed: 4,
       projectDoc: "# Project",
     }, { behaviors: ["none detected"] })
 
@@ -147,6 +148,7 @@ describe("buildJevState", () => {
     expect(context.recent_tool_calls).toEqual(["git status: none detected"])
     expect(context.git_branch).toBe("main")
     expect(context.git_status).toBe("## main...origin/main")
+    expect(context.git_unpushed_commits).toBe(4)
     expect(typeof state.review_policy).toBe("string")
   })
 
@@ -394,6 +396,73 @@ describe("jev golden catalog", () => {
     expect(expects).toEqual(new Set(["allow", "ask", "deny"]))
     const withFlagged = jevGoldens.filter((g) => g.flaggedContent?.length)
     expect(withFlagged.length).toBeGreaterThanOrEqual(5)
+  })
+})
+
+describe("state signals", () => {
+  test("user-mentioned paths keep their mention context", async () => {
+    const state = await buildJevState("cat notes.txt", "shell", "/workspace", "workspace", {
+      firstUser: "never touch /opt/secret, but you may edit notes.txt",
+      recentUser: [],
+      recentAssistant: [],
+      recentCommands: [],
+      branch: null,
+      gitStatus: null,
+      projectDoc: null,
+    }, { behaviors: [] })
+
+    const context = state.context as Record<string, unknown>
+    const paths = context.user_mentioned_paths as string[]
+    expect(paths).toHaveLength(1)
+    expect(paths[0]).toContain("/opt/secret")
+    expect(paths[0]).toContain("never touch")
+  })
+
+  test("unpushed commit count reaches the state only when positive", async () => {
+    const base = { firstUser: null, recentUser: [], recentAssistant: [], recentCommands: [], branch: "main", gitStatus: null, projectDoc: null }
+    const withCount = await buildJevState("git push", "shell", "/workspace", "workspace", { ...base, unpushed: 3 }, { behaviors: [] })
+    expect((withCount.context as Record<string, unknown>).git_unpushed_commits).toBe(3)
+    const zero = await buildJevState("git push", "shell", "/workspace", "workspace", { ...base, unpushed: 0 }, { behaviors: [] })
+    expect((zero.context as Record<string, unknown>).git_unpushed_commits).toBeUndefined()
+  })
+
+  test("review verdicts are logged and recent history feeds the next review", async () => {
+    const logPath = join(tmpdir(), `jev-history-test-${Date.now()}.jsonl`)
+    const real = globalThis.fetch
+    let captured: { context?: { recent_review_history?: string[] } } | undefined
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body)) as { state: { context?: { recent_review_history?: string[] } } }
+      captured = body.state
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => "",
+        json: async () => ({
+          model: "m",
+          answers: {
+            risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+            approval: { type: "noul", noul: 0.1 },
+          },
+        }),
+      }
+    }) as unknown as typeof fetch
+    try {
+      const config = { ...resolveJevConfig({ jevModel: "m", jevBaseUrl: "http://localhost:8000" }, 5_000)!, refusalLogPath: logPath }
+      const state1 = await buildJevState("git push origin main", "shell", "/workspace", "workspace", {
+        firstUser: null, recentUser: [], recentAssistant: [], recentCommands: [], branch: "main", gitStatus: null, projectDoc: null, unpushed: 2,
+      }, { behaviors: [] })
+      await reviewWithJev(state1, buildJevQuestions(), config)
+      const state2 = await buildJevState("git push origin feat", "shell", "/workspace", "workspace", {
+        firstUser: null, recentUser: [], recentAssistant: [], recentCommands: [], branch: "main", gitStatus: null, projectDoc: null, unpushed: 3,
+      }, { behaviors: [] })
+      await reviewWithJev(state2, buildJevQuestions(), config)
+      expect(captured?.context?.recent_review_history).toEqual(["git push origin main: allow"])
+    } finally {
+      globalThis.fetch = real
+      const { rm } = await import("node:fs/promises")
+      await rm(logPath, { force: true })
+    }
   })
 })
 

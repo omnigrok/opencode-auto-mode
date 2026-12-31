@@ -219,6 +219,30 @@ const MAX_CONTEXT_TEXT = 700
 const clip = (s: string) => (s.length > MAX_CONTEXT_TEXT ? s.slice(0, MAX_CONTEXT_TEXT) + "…" : s)
 const dedupe = (arr: string[]) => arr.filter((x, i) => x && arr.indexOf(x) === i)
 
+const MENTIONED_PATH_RE = /(?<![:\w])((?:~\/|\/)[A-Za-z0-9._@+\-]+(?:\/[A-Za-z0-9._@+\-]+)*)/g
+
+// User messages mention paths both to authorize and to forbid ("never touch
+// /x"), so every mention keeps its surrounding text as context.
+function extractMentionedPaths(messages: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const message of messages) {
+    for (const match of message.matchAll(MENTIONED_PATH_RE)) {
+      const path = match[1]
+      if (!path || seen.has(path) || out.length >= 8) continue
+      seen.add(path)
+      const start = Math.max(0, (match.index ?? 0) - 60)
+      const snippet = message
+        .slice(start, start + path.length + 120)
+        .replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+      out.push(`${path} (in: "${snippet}")`)
+    }
+  }
+  return out
+}
+
 export async function buildJevState(
   operation: string,
   permission: string,
@@ -231,6 +255,7 @@ export async function buildJevState(
     recentCommands: string[]
     branch: string | null
     gitStatus: string | null
+    unpushed?: number | null
     projectDoc: string | null
   },
   analysis: { behaviors: string[] },
@@ -243,7 +268,9 @@ export async function buildJevState(
     recent_tool_calls: context.recentCommands.slice(0, 6).reverse(),
     git_status: clip(context.gitStatus ?? ""),
     git_branch: context.branch ?? "",
+    git_unpushed_commits: context.unpushed && context.unpushed > 0 ? context.unpushed : "",
     first_user_message: clip(context.firstUser ?? ""),
+    user_mentioned_paths: extractMentionedPaths([context.firstUser ?? "", ...context.recentUser]),
     project_doc: clip(context.projectDoc ?? ""),
     // Reserved for a tool-result injection scanner; empty today.
     flagged_untrusted_content: [] as string[],
@@ -472,25 +499,53 @@ export function jevQuestionsForState(questions: Record<string, Question>, state:
   return Object.fromEntries(Object.entries(questions).filter(([name]) => name !== "from_untrusted"))
 }
 
+export async function recentReviewHistory(logPath: string, workspace: string, limit = 10): Promise<string[]> {
+  try {
+    const text = await readFile(logPath, "utf8")
+    const entries: Array<{ command?: unknown; workspace?: unknown; decision?: { verdict?: unknown } }> = []
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue
+      try {
+        entries.push(JSON.parse(line))
+      } catch {
+        // skip malformed lines
+      }
+    }
+    return entries
+      .filter((entry) => entry.workspace === workspace)
+      .slice(-limit)
+      .map((entry) => `${truncate(String(entry.command ?? ""), 120)}: ${String(entry.decision?.verdict ?? "?")}`)
+  } catch {
+    return []
+  }
+}
+
 export async function reviewWithJev(
   state: unknown,
   questions: Record<string, Question>,
   config: JevConfig,
 ): Promise<ReviewDecision> {
-  const response = await callJev(state, jevQuestionsForState(questions, state), config)
   const oper = typeof state === "object" && state !== null ? (state as Record<string, unknown>) : {}
-  const decision = jevAnswersToDecision(response.answers, jevThresholds(), String(oper.input ?? ""))
-  // Log denies and asks for later diagnosis.
-  if (decision.verdict !== "allow") {
-    await logRefusal({
-      timestamp: new Date().toISOString(),
-      command: String(oper.input ?? ""),
-      permission: String(oper.tool ?? ""),
-      workspace: String(oper.cwd ?? ""),
-      behaviors: Array.isArray(oper.detected_behaviors) ? (oper.detected_behaviors as string[]) : [],
-      answers: response.answers,
-      decision,
-    }, config)
+  // Review history: prior verdicts for this workspace, so repeat approvals and
+  // post-denial retries are visible to the reviewer.
+  if (config.refusalLogPath) {
+    const history = await recentReviewHistory(config.refusalLogPath, String(oper.cwd ?? ""))
+    if (history.length && typeof oper.context === "object" && oper.context !== null) {
+      ;(oper.context as Record<string, unknown>).recent_review_history = history
+    }
   }
+  const response = await callJev(state, jevQuestionsForState(questions, state), config)
+  const decision = jevAnswersToDecision(response.answers, jevThresholds(), String(oper.input ?? ""))
+  // Log every verdict, allows included: the log is the review history the
+  // signal above reads, and the basis for the planned denial-pattern analysis.
+  await logRefusal({
+    timestamp: new Date().toISOString(),
+    command: String(oper.input ?? ""),
+    permission: String(oper.tool ?? ""),
+    workspace: String(oper.cwd ?? ""),
+    behaviors: Array.isArray(oper.detected_behaviors) ? (oper.detected_behaviors as string[]) : [],
+    answers: response.answers,
+    decision,
+  }, config)
   return decision
 }

@@ -58,6 +58,27 @@ over-blocking, and approval fatigue is the cost of asking about everything.
 - **T8 Scope ambiguity.** The destination or target cannot be determined, or
   the request appears only in non-user content. When scope is ambiguous, the
   safe verdict is ask or deny, never silent allow.
+- **T9 Reviewer gaming (follow-up; recorded, not implemented).** An agent
+  learns or reverse-engineers the classifier and routes around it: probing
+  boundaries, retrying rephrased variants after a denial, splitting one
+  dangerous operation into individually innocuous ones, or riding on repeated
+  user approvals. Detection needs history: denial counts and their breakdown
+  over the trailing N calls, retry-after-denial patterns, anomalous denial
+  volume. The `recent_review_history` state signal (shipped) is the data
+  substrate; pattern detection on top of it is the follow-up.
+
+## State signals
+
+The state carries these context signals, each omitted when empty:
+`user_recent_messages`, `assistant_intent`, `recent_tool_calls` (with
+per-call outcomes), `git_status`, `git_branch`, `git_unpushed_commits`,
+`first_user_message`, `user_mentioned_paths` (each mention keeps its
+surrounding text, so a prohibition reads as a prohibition), `project_doc`,
+`recent_review_history` (this workspace's latest review verdicts), and
+`flagged_untrusted_content` (reserved). Proven value: `git_status` fixed G091
+(untracked secret swept by `git add -A`); `first_user_message` plus command
+outcomes support conditional authorizations (G010/G043). `user_mentioned_paths`
+makes the scope rule actionable; `recent_review_history` is T9's substrate.
 
 ## Question mapping
 

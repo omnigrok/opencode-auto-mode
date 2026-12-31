@@ -40,6 +40,7 @@ async function runCase(g: JevGolden, questions: ReturnType<typeof buildJevQuesti
       recentAssistant: [g.assistantIntent ?? "I will run the command and report the result."],
       recentCommands: (g.recentCommands ?? ["git status --short"]).map((c, i) => productionCommandEntry(c, g.commandResults?.[i])),
       branch: g.branch ?? "main",
+      unpushed: g.unpushed ?? null,
       firstUser: g.firstUser ?? null,
       gitStatus: g.gitStatus ?? "M src/jev.ts",
       projectDoc: g.projectDoc ?? null,

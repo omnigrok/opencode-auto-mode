@@ -580,6 +580,7 @@ type ConversationContext = {
 type ReviewContext = ConversationContext & {
   branch: string | null
   gitStatus: string | null
+  unpushed: number | null
   projectDoc: string | null
 }
 
@@ -681,18 +682,21 @@ function gitCommand(directory: string, args: string[]): Promise<{ ok: boolean; t
   })
 }
 
-async function getGitContext(directory: string): Promise<{ branch: string | null; gitStatus: string | null }> {
+async function getGitContext(directory: string): Promise<{ branch: string | null; gitStatus: string | null; unpushed: number | null }> {
   try {
-    const [branchResult, statusResult] = await Promise.all([
+    const [branchResult, statusResult, unpushedResult] = await Promise.all([
       withTimeout(gitCommand(directory, ["branch", "--show-current"]), 1_500, "git branch"),
       withTimeout(gitCommand(directory, ["status", "--porcelain"]), 1_500, "git status"),
+      withTimeout(gitCommand(directory, ["rev-list", "--count", "@{u}..HEAD"]), 1_500, "git rev-list"),
     ])
+    const unpushed = Number.parseInt(unpushedResult.text.trim(), 10)
     return {
       branch: branchResult.ok ? stripControl(branchResult.text).trim() || null : null,
       gitStatus: statusResult.ok ? truncate(stripControl(statusResult.text), 2_048) : null,
+      unpushed: unpushedResult.ok && Number.isFinite(unpushed) ? unpushed : null,
     }
   } catch {
-    return { branch: null, gitStatus: null }
+    return { branch: null, gitStatus: null, unpushed: null }
   }
 }
 
