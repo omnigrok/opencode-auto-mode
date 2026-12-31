@@ -2056,21 +2056,59 @@ describe("tri-state ask verdict", () => {
     }
   })
 
-  test("tool hook fails closed on ask for non-shell tools", async () => {
+  test("tool hook defers a non-shell ask to the permission layer with the reason", async () => {
     const stub = stubJevFetch(askPayload())
     try {
       const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
 
-      let threw = false
-      try {
-        await executeBefore(hooks, "mcp_deploy", { target: "staging" })
-      } catch (error) {
-        threw = true
-        expect((error as Error).message).toContain("could not confidently allow")
-      }
+      // Must not throw: the permission layer owns the prompt now.
+      await executeBefore(hooks, "mcp_deploy", { target: "staging" })
 
-      expect(threw).toBe(true)
+      const event = {
+        sessionID: "session",
+        action: "mcp_deploy",
+        resources: ["staging"],
+        source: { type: "tool", messageID: "message", id: "call" },
+        effect: "ask",
+      }
+      await hooks.permissionHooks["evaluate"]?.(event)
+
+      expect(event.effect).toBe("ask")
+      expect(event.message).toContain("risk 2.0/3")
       expect(state.promptCalls).toBe(0)
+      expect(stub.calls()).toBe(1)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("an allowed non-shell call suppresses the configured prompt", async () => {
+    const stub = stubJevFetch({
+      model: "m",
+      answers: {
+        risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+        approval: { type: "noul", noul: 0.1 },
+        user_requested: { type: "noul", noul: 0 },
+        from_untrusted: { type: "noul", noul: 0 },
+      },
+      usage: { input: 10, output: 0 },
+    })
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+      await executeBefore(hooks, "mcp_deploy", { target: "staging" })
+
+      const event = {
+        sessionID: "session",
+        action: "mcp_deploy",
+        resources: ["staging"],
+        source: { type: "tool", messageID: "message", id: "call" },
+        effect: "ask",
+      }
+      await hooks.permissionHooks["evaluate"]?.(event)
+
+      expect(event.effect).toBe("allow")
+      expect(stub.calls()).toBe(1)
     } finally {
       stub.restore()
     }

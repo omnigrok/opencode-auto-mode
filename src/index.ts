@@ -911,6 +911,10 @@ export default Plugin.define({
 
     const cache = new Map<string, { expires: number; decision: Decision }>()
     const pending = new Map<string, Promise<Decision>>()
+    // Tool-hook decisions handed to the permission layer by call id. Without
+    // this, non-shell actions (read, edit, execute) fall through the evaluate
+    // hook to the raw configured ask — or, for allow, prompt unnecessarily.
+    const pendingAsks = new Map<string, { expires: number; decision: Decision }>()
 
     // v2 App context is { name, version, channel }; a structured log method may
     // exist at runtime. Use it when present; never let logging break handling.
@@ -1201,11 +1205,18 @@ export default Plugin.define({
         throw new Error(`Auto-reviewer unavailable; ${tool} operation blocked: ${failure}`)
       }
 
+      const defer = (verdict: Decision) => {
+        pendingAsks.set(event.id, { expires: Date.now() + CACHE_TTL_MS, decision: verdict })
+        if (pendingAsks.size > 64) {
+          for (const [id, entry] of pendingAsks) {
+            if (entry.expires <= Date.now()) pendingAsks.delete(id)
+          }
+        }
+      }
       await reportDecision(decision)
       if (decision.verdict === "ask") {
         // Shell tools get their user prompt from the permission evaluate hook;
         // passing through here avoids double-judging the same cached decision.
-        // Non-shell tools have no ask channel in this hook, so fail closed.
         if (SHELL_TOOL_NAMES.has(tool)) {
           await log("info", "Pre-execution tool review deferred to the user prompt", {
             tool,
@@ -1214,12 +1225,19 @@ export default Plugin.define({
           })
           return
         }
-        await log("info", "Pre-execution tool review was uncertain; blocking non-shell operation", {
+        // Non-shell: hand the verdict to the permission layer, which can
+        // prompt the user with the reason instead of failing closed.
+        defer(decision)
+        await log("info", "Pre-execution tool review uncertain; deferring to the permission prompt", {
           tool,
           callID: event.id,
           reason: decision.reason,
         })
-        throw new Error(`Auto-reviewer could not confidently allow ${tool}: ${decision.reason}`)
+        return
+      }
+      if (decision.verdict === "allow" && !SHELL_TOOL_NAMES.has(tool)) {
+        // Let the evaluate hook suppress the configured ask for this call.
+        defer(decision)
       }
       if (decision.verdict === "deny") {
         await log("info", "Pre-execution tool review blocked the operation", {
@@ -1234,6 +1252,16 @@ export default Plugin.define({
     // v1 "permission.ask" -> v2 permission evaluate hook; setting event.effect
     // allows or denies the request before any user prompt is shown.
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
+      // A tool-hook decision for this exact call: apply it so an allowed call
+      // never prompts and an uncertain one prompts with the reviewer's reason.
+      const callId = event.source?.id
+      const pending = callId ? pendingAsks.get(callId) : undefined
+      if (pending && callId) {
+        pendingAsks.delete(callId)
+        event.effect = pending.decision.verdict
+        if (pending.decision.verdict !== "allow") event.message = pending.decision.reason
+        return
+      }
       if (!REVIEW_PERMISSIONS.has(event.action)) return
       const command = typeof event.metadata?.command === "string" ? event.metadata.command.trim() : ""
       if (!command) return
