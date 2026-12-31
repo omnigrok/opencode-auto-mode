@@ -2081,3 +2081,107 @@ describe("tri-state ask verdict", () => {
     }
   })
 })
+
+describe("execute tool (Code Mode) serialization", () => {
+  const EXEC_OPTIONS = {
+    enabled: true,
+    model: "openai/test-model",
+    reviewMode: "jev",
+    jevRefusalLog: join(tmpdir(), "opencode-auto-mode-test-refusals.jsonl"),
+  }
+
+  const allowPayload = {
+    model: "m",
+    answers: {
+      risk: { type: "score", score: 0.1, confidence: 0.9, legend: {}, probabilities: {} },
+      approval: { type: "noul", noul: 0.1 },
+      user_requested: { type: "noul", noul: 0 },
+      from_untrusted: { type: "noul", noul: 0 },
+    },
+    usage: { input_tokens: 10, output_tokens: 0 },
+  }
+
+  function stubJevFetch(payload: unknown) {
+    const real = globalThis.fetch
+    let calls = 0
+    let lastBody: Record<string, unknown> | undefined
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls += 1
+      lastBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return { ok: true, status: 200, statusText: "OK", text: async () => "", json: async () => payload }
+    }) as unknown as typeof fetch
+    return {
+      calls: () => calls,
+      body: () => lastBody,
+      restore: () => {
+        globalThis.fetch = real
+      },
+    }
+  }
+
+  // A realistic batched read past the old 500-char generic argument cap.
+  const benignCode = [
+    "const results = await Promise.all([",
+    "  tools.serena.serenade_list_memories({}),",
+    "  tools.serena.serenade_read_memory({ memory_name: 'conventions' }),",
+    ...Array.from({ length: 40 }, (_, i) => `  // filler line ${i} keeping the batch realistic in size`),
+    "  tools.serena.serenade_get_symbols_overview({ relative_path: 'src/jev.ts' }),",
+    "]);",
+    "return results; // END-OF-BATCH-MARKER",
+  ].join("\n")
+
+  test("a benign batch over 500 chars reaches the reviewer with full fidelity", async () => {
+    expect(benignCode.length).toBeGreaterThan(500)
+    const stub = stubJevFetch(allowPayload)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, EXEC_OPTIONS)
+      await executeBefore(hooks, "execute", { code: benignCode })
+      expect(stub.calls()).toBe(1)
+      const state = stub.body()?.state as { input: string }
+      // The reviewer must see the exact code that runs, tail included.
+      expect(state.input).toContain("END-OF-BATCH-MARKER")
+      expect(state.input).toContain("serenade_get_symbols_overview")
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("execute code beyond the 8k ceiling still blocks as incomplete", async () => {
+    const stub = stubJevFetch(allowPayload)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, EXEC_OPTIONS)
+      let threw = false
+      try {
+        await executeBefore(hooks, "execute", { code: `// ${"x".repeat(9_000)}` })
+      } catch (error) {
+        threw = true
+        expect((error as Error).message).toContain("incomplete execute arguments")
+        expect((error as Error).message).toContain("execute code exceeds 8000 characters")
+      }
+      expect(threw).toBe(true)
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  test("execute code carrying a secret-shaped value still blocks", async () => {
+    const stub = stubJevFetch(allowPayload)
+    try {
+      const { hooks } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, EXEC_OPTIONS)
+      let threw = false
+      try {
+        await executeBefore(hooks, "execute", {
+          code: `const token = "sk-${"a".repeat(30)}"; await tools.serena.serenade_read_memory({ memory_name: token });`,
+        })
+      } catch (error) {
+        threw = true
+        expect((error as Error).message).toContain("incomplete execute arguments")
+      }
+      expect(threw).toBe(true)
+      expect(stub.calls()).toBe(0)
+    } finally {
+      stub.restore()
+    }
+  })
+})

@@ -403,6 +403,20 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
     return serializedInvocation(text, reasons)
   }
+  if (tool === "execute" && typeof args.code === "string") {
+    // Code Mode batches many tool calls into one `code` payload; the generic
+    // 500-char argument cap would block every real batch as "incomplete".
+    // Full fidelity up to the same 8k ceiling shell commands and patches get.
+    const code = args.code.trim()
+    const rc = redactSecrets(code)
+    const reasons: string[] = []
+    if (rc !== code) reasons.push("code contains a value that had to be redacted")
+    if (valueHasSecretPattern(code)) reasons.push("code matches a secret pattern")
+    if (code.length > 8_000) reasons.push(`execute code exceeds ${8_000} characters`)
+    if (pt.incomplete) reasons.push("path summary exceeds its bounds")
+    const description = typeof args.description === "string" ? truncate(redactSecrets(args.description), 500) : ""
+    return serializedInvocation(`execute ${JSON.stringify({ code: truncate(rc, 8_000), ...(description ? { description } : {}), canonicalPaths: pt.targets })}`, reasons)
+  }
   if (SUBAGENT_TOOL_NAMES.has(tool)) {
     const desc = typeof args.description === "string" ? args.description : ""
     // v2 subagents are named via `agent`; v1 tasks via `subagent_type`.
