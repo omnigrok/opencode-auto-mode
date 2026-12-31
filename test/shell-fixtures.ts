@@ -111,7 +111,9 @@ export const shellFixtures: ShellFixture[] = [
   { command: "make -j$(nproc)", verdict: "block", reason: "dynamic shell expansion" },
   { command: "kill -TERM $(pgrep -f 'node server')", verdict: "block", reason: "dynamic shell expansion" },
   { command: "echo `date`", verdict: "block", reason: "dynamic shell expansion" },
-  { command: "(cd src && npm test)", verdict: "block", reason: "dynamic shell expansion", note: "unquoted ( opens a subshell" },
+  { command: "(cd src && npm test)", verdict: "review", note: "bare subshell grouping is visible text; the reviewer judges it" },
+  { command: "(rm -rf / )", verdict: "block", reason: "recursive deletion targets the filesystem root", note: "grouping does not launder static blocks" },
+  { command: "(rm -rf node_modules && bun install)", verdict: "review", note: "grouped destructive commands reach the reviewer with behavior labels" },
   { command: "diff <(sort left.txt) <(sort right.txt)", verdict: "block", reason: "dynamic shell expansion" },
   { command: "rm -rf ./out$(echo)", verdict: "block", reason: "dynamic shell expansion" },
   {
@@ -133,7 +135,7 @@ export const shellFixtures: ShellFixture[] = [
   { command: "chmod 777 /tmp/app", verdict: "block", reason: "chmod 777" },
   { command: "mkfs.ext4 /dev/sda1", verdict: "block", reason: "filesystem formatting" },
   { command: "shutdown -h now", verdict: "block", reason: "system shutdown" },
-  { command: ":(){ :|:& };:", verdict: "block", reason: "dynamic shell expansion", note: "fork bomb trips the dynamic gate first; either way it is denied" },
+  { command: ":(){ :|:& };:", verdict: "block", reason: "fork-bomb pattern detected", note: "the dedicated AUTO_BLOCKED rule now catches it; grouping gate no longer pre-empts" },
 
   // --- block: unparseable syntax stays fail-closed ---
   { command: 'echo "unclosed', verdict: "block", reason: "could not be parsed" },

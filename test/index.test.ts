@@ -1249,8 +1249,8 @@ describe("pre-execution review", () => {
     }
   })
 
-  test.each(["(./link/script)", "echo $(./link/script)"])(
-    "blocks shell grouping or substitution with unverifiable path semantics: %s",
+  test.each(["echo $(./link/script)"])(
+    "blocks shell substitution with unverifiable path semantics: %s",
     async (command) => {
       const base = await mkdtemp(join(tmpdir(), "auto-mode-dynamic-shell-"))
       const project = join(base, "project")
@@ -1264,7 +1264,7 @@ describe("pre-execution review", () => {
         const { hooks, state } = await makeHooks("ALLOW: reviewer must not be reached", [], project)
 
         await expect(executeBefore(hooks, "bash", { command })).rejects.toThrow(
-          "dynamic shell expansion or grouping cannot be safely reviewed",
+          "dynamic shell expansion cannot be safely reviewed",
         )
 
         expect(state.promptCalls).toBe(0)
@@ -1273,6 +1273,27 @@ describe("pre-execution review", () => {
       }
     },
   )
+
+  test("sends bare subshell grouping to the reviewer: its text is exactly what runs", async () => {
+    const base = await mkdtemp(join(tmpdir(), "auto-mode-grouped-shell-"))
+    const project = join(base, "project")
+    const external = join(base, "external")
+    await mkdir(project)
+    await mkdir(external)
+    await writeFile(join(external, "script"), "safe test marker")
+    await symlink(external, join(project, "link"))
+
+    try {
+      const { hooks, state } = await makeHooks("ALLOW: grouped script is visible text", [], project)
+
+      await executeBefore(hooks, "bash", { command: "(./link/script)" })
+
+      expect(state.promptCalls).toBe(1)
+      expect(state.reviewerRequests[0]).toContain("(./link/script)")
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
 
   test("sends plain variable expansion to the reviewer with an env-expansion behavior", async () => {
     const { hooks, state } = await makeHooks("ALLOW: printing the temp directory")
@@ -1310,10 +1331,10 @@ describe("pre-execution review", () => {
     const { hooks, state } = await makeHooks()
 
     await expect(executeBefore(hooks, "bash", { command: "echo `id`" })).rejects.toThrow(
-      "dynamic shell expansion or grouping cannot be safely reviewed",
+      "dynamic shell expansion cannot be safely reviewed",
     )
     await expect(executeBefore(hooks, "bash", { command: "diff <(ls a) <(ls b)" })).rejects.toThrow(
-      "dynamic shell expansion or grouping cannot be safely reviewed",
+      "dynamic shell expansion cannot be safely reviewed",
     )
 
     expect(state.promptCalls).toBe(0)

@@ -688,7 +688,12 @@ function analyzeCommand(command: string): Analysis {
   // scanShell decides which metacharacters sit where the shell would execute
   // them; quoted or escaped parens and backticks are literal argv text.
   const scan = scanShell(command)
-  if (scan.dynamic.length > 0) return { behaviors: [], hardBlockReason: "dynamic shell expansion or grouping cannot be safely reviewed" }
+  // Bare subshell grouping hides nothing — its text is exactly what runs — so
+  // it falls through to the reviewer like any other command. Substitutions
+  // ($(...), backticks, <(...)) reshape the command line at runtime; fail closed.
+  if (scan.dynamic.some((kind) => kind !== "subshell-grouping")) {
+    return { behaviors: [], hardBlockReason: "dynamic shell expansion cannot be safely reviewed" }
+  }
   // Syntax the shell itself could not parse cannot be reviewed either.
   if (scan.ambiguous) return { behaviors: [], hardBlockReason: "shell quoting or heredoc could not be parsed" }
   for (const blocked of AUTO_BLOCKED) { if (blocked.pattern.test(command)) return { behaviors: [], hardBlockReason: blocked.reason } }
