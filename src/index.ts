@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { lstat, readFile, realpath, stat } from "node:fs/promises"
+import { appendFile, lstat, readFile, realpath, stat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 import type { Plugin as PluginNS } from "@opencode/plugin"
@@ -46,6 +46,16 @@ type PermissionAskedRequest = {
 
 const SERVICE = "auto-reviewer"
 const REVIEWER_AGENT = "auto-reviewer"
+const HOOK_TRACE_PATH = "/tmp/jev-hooktrace.jsonl"
+
+// Temporary diagnostic: record which instance handled which stage of a call.
+async function trace(stage: string, data: Record<string, unknown>) {
+  try {
+    await appendFile(HOOK_TRACE_PATH, JSON.stringify({ at: new Date().toISOString(), stage, ...data }) + "\n")
+  } catch {
+    // Best-effort diagnostics must never affect handling.
+  }
+}
 const DEFAULT_REVIEW_TIMEOUT_MS = 60_000
 const CONTEXT_TIMEOUT_MS = 3_000
 const CACHE_TTL_MS = 60_000
@@ -1218,6 +1228,7 @@ export default Plugin.define({
         }
       }
       await reportDecision(decision)
+      void trace("tool", { tool, id: event.id, verdict: decision.verdict })
       if (decision.verdict === "ask") {
         // Hand the verdict to the permission layer; the evaluate hook turns it
         // into a user prompt carrying the reviewer's reason.
@@ -1250,6 +1261,7 @@ export default Plugin.define({
       // never prompts and an uncertain one prompts with the reviewer's reason.
       const callId = event.source?.id
       const pending = callId ? pendingAsks.get(callId) : undefined
+      void trace("eval", { action: event.action, sourceId: callId ?? null, mapHit: Boolean(pending) })
       if (pending && callId) {
         pendingAsks.delete(callId)
         event.effect = pending.decision.verdict
