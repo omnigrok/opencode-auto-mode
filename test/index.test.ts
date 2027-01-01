@@ -2243,6 +2243,48 @@ describe("tri-state ask verdict", () => {
     }
   })
 
+  // The v1 permission.asked event subscription and the v2 evaluate hook both
+  // see every shell permission request. Measured 2027-01-01 in the splash
+  // review log: one call logged a serialized tool-hook entry and a raw
+  // re-review entry ~2s apart. The event path must apply the tool hook's
+  // pending verdict instead of sampling the model a second time.
+  test("the permission event path applies a pending allow without re-reviewing", async () => {
+    const { hooks, state } = await makeHooks("ALLOW: test operation")
+
+    await executeBefore(hooks, "shell", { command: "printf test" })
+    expect(state.promptCalls).toBe(1)
+
+    hooks.pushEvent({
+      type: "permission.asked",
+      data: { id: "req-allow", sessionID: "session", action: "shell", metadata: {}, resources: ["printf test"], source: { type: "tool", id: "call" } },
+    })
+
+    await waitFor(() => state.replies.length > 0)
+    expect(state.promptCalls).toBe(1) // no second model call
+    expect(state.replies[0]).toMatchObject({ requestID: "req-allow", decision: "once" })
+  })
+
+  test("the permission event path leaves a pending ask for the evaluate hook", async () => {
+    const stub = stubJevFetch(askPayload())
+    try {
+      const { hooks, state } = await makeHooks(undefined, [], "/workspace/project", [], [], {}, JEVEY_OPTIONS)
+
+      await executeBefore(hooks, "shell", { command: "printf test" })
+      expect(stub.calls()).toBe(1)
+
+      hooks.pushEvent({
+        type: "permission.asked",
+        data: { id: "req-ask", sessionID: "session", action: "shell", metadata: {}, resources: ["printf test"], source: { type: "tool", id: "call" } },
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(stub.calls()).toBe(1) // no second model call
+      expect(state.replies.length).toBe(0) // the prompt stays open for the user
+    } finally {
+      stub.restore()
+    }
+  })
+
   test("an allowed non-shell call suppresses the configured prompt", async () => {
     const stub = stubJevFetch({
       model: "m",
