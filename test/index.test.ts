@@ -2073,6 +2073,26 @@ describe("system scratch directory", () => {
     expect(state.promptCalls).toBe(1)
     expect(state.reviewerRequests[0]).toContain("external-path")
   })
+
+  test("a deferred allow answers both permission requests a write raises", async () => {
+    const { hooks, state } = await makeHooks()
+
+    await executeBefore(hooks, "write", { path: scratchTarget("plumb"), content: "x\n" })
+    expect(state.promptCalls).toBe(0) // static-allow, no reviewer call
+
+    // Measured 2027-01-01 hook trace: one write raises an external_directory
+    // request and then an edit request, both keyed by the same call id. The
+    // deferred verdict must answer both; consuming it on the first leaves the
+    // edit request unanswered and the native prompt surfaces.
+    const callId = "call"
+    const dirEvent = { sessionID: "session", action: "external_directory", source: { id: callId } }
+    await hooks.permissionHooks["evaluate"]?.(dirEvent as never)
+    expect(dirEvent.effect).toBe("allow")
+
+    const editEvent = { sessionID: "session", action: "edit", source: { id: callId } }
+    await hooks.permissionHooks["evaluate"]?.(editEvent as never)
+    expect(editEvent.effect).toBe("allow")
+  })
 })
 
 describe("tri-state ask verdict", () => {
