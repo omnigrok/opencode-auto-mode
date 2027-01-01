@@ -248,6 +248,15 @@ async function executeBefore(hooks: Hooks, tool: string, args: Record<string, un
   return hook({ tool, sessionID: "session", agent: "main", messageID: "message", id: "call", input: args })
 }
 
+// Non-scratch fixture root. Path inspection classifies the system scratch
+// roots ($TMPDIR, /tmp, /var/folders/*/T) as scratch, so fixtures that must
+// read as "external" live under ~/.cache instead. Tests remove them in finally.
+async function mkExternalTemp(prefix: string) {
+  const cache = join(homedir(), ".cache")
+  await mkdir(cache, { recursive: true })
+  return mkdtemp(join(cache, prefix))
+}
+
 async function waitFor(condition: () => boolean, timeoutMs = 5_000) {
   const start = Date.now()
   while (!condition()) {
@@ -578,7 +587,7 @@ describe("pre-execution review", () => {
   })
 
   test("resolves a symlinked Bash workdir before review", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-workdir-"))
+    const base = await mkExternalTemp("auto-mode-workdir-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -599,7 +608,7 @@ describe("pre-execution review", () => {
   })
 
   test("resolves symlinked Bash operands before review", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-operand-"))
+    const base = await mkExternalTemp("auto-mode-operand-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -619,10 +628,10 @@ describe("pre-execution review", () => {
     }
   })
 
-  test.each(["read", "lsp"])(
+  test.each(["read", "write", "lsp"])(
     "reviews canonical external targets for %s",
     async (tool) => {
-      const base = await mkdtemp(join(tmpdir(), `auto-mode-${tool}-`))
+      const base = await mkExternalTemp(`auto-mode-${tool}-`)
       const project = join(base, "project")
       const external = join(base, "external")
       await mkdir(project)
@@ -643,28 +652,6 @@ describe("pre-execution review", () => {
       }
     },
   )
-
-  // Write targets under the system scratch root are statically allowed (see
-  // the "system scratch directory" suite), so the external-write contract
-  // needs a genuinely external canonical target.
-  test("reviews a canonical external write target", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-write-"))
-    const project = join(base, "project")
-    await mkdir(project)
-    await symlink("/private/etc/hosts", join(project, "link"))
-
-    try {
-      const { hooks, state } = await makeHooks("ALLOW: test inspects canonical path", [], project)
-
-      await executeBefore(hooks, "write", { path: join(project, "link"), content: "x\n" })
-
-      expect(state.promptCalls).toBe(1)
-      expect(state.reviewerRequests[0]).toContain("/private/etc/hosts")
-      expect(state.reviewerRequests[0]).toContain("canonical target is outside the project")
-    } finally {
-      await rm(base, { recursive: true, force: true })
-    }
-  })
 
   test("labels user messages as authorization context for external access", async () => {
     const authorization = "Read files in /outside/authorized-project to fix the plugin."
@@ -1144,7 +1131,7 @@ describe("pre-execution review", () => {
   })
 
   test("canonicalizes Bash paths embedded in option values", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-option-path-"))
+    const base = await mkExternalTemp("auto-mode-option-path-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -1165,7 +1152,7 @@ describe("pre-execution review", () => {
   })
 
   test("canonicalizes Bash paths attached to short options", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-short-option-"))
+    const base = await mkExternalTemp("auto-mode-short-option-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -1188,7 +1175,7 @@ describe("pre-execution review", () => {
   test.each(["-F", "-T"])(
     "canonicalizes paths attached to arbitrary short option %s",
     async (option) => {
-      const base = await mkdtemp(join(tmpdir(), "auto-mode-generic-option-"))
+      const base = await mkExternalTemp("auto-mode-generic-option-")
       const project = join(base, "project")
       const external = join(base, "external")
       await mkdir(project)
@@ -1212,7 +1199,7 @@ describe("pre-execution review", () => {
   test.each([">", ">>", "2>", "<", ">|", "<>", "&>", "&>>"])(
     "canonicalizes attached shell redirection %s",
     async (redirect) => {
-      const base = await mkdtemp(join(tmpdir(), "auto-mode-redirection-"))
+      const base = await mkExternalTemp("auto-mode-redirection-")
       const project = join(base, "project")
       const external = join(base, "external")
       await mkdir(project)
@@ -1234,7 +1221,7 @@ describe("pre-execution review", () => {
   )
 
   test("canonicalizes a project-relative executable token", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-executable-"))
+    const base = await mkExternalTemp("auto-mode-executable-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -1257,7 +1244,7 @@ describe("pre-execution review", () => {
   test.each(["cat link\\/script", 'cat ./"link"/script', "true;./link/script", "true&&./link/script", "true|./link/script"])(
     "canonicalizes shell-effective path syntax in %s",
     async (command) => {
-      const base = await mkdtemp(join(tmpdir(), "auto-mode-shell-path-"))
+      const base = await mkExternalTemp("auto-mode-shell-path-")
       const project = join(base, "project")
       const external = join(base, "external")
       await mkdir(project)
@@ -1279,7 +1266,7 @@ describe("pre-execution review", () => {
   )
 
   test("sends a deterministic double-quoted backslash path to the reviewer", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-backslash-path-"))
+    const base = await mkExternalTemp("auto-mode-backslash-path-")
     const project = join(base, "project")
     const external = join(base, "external")
     const linkName = String.raw`link\q`
@@ -1424,7 +1411,7 @@ describe("pre-execution review", () => {
   })
 
   test("canonicalizes apply_patch move destinations", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-patch-move-"))
+    const base = await mkExternalTemp("auto-mode-patch-move-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
@@ -1464,7 +1451,7 @@ describe("pre-execution review", () => {
   })
 
   test("includes patch contents when an external target requires review", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-external-patch-content-"))
+    const base = await mkExternalTemp("auto-mode-external-patch-content-")
     const project = join(base, "project")
     const external = join(base, "external")
     const marker = "EXTERNAL_PATCH_CONTENT_MARKER"
@@ -1494,7 +1481,7 @@ describe("pre-execution review", () => {
   ])(
     "does not statically permit whitespace-padded external %s paths",
     async (_operation, directive) => {
-      const base = await mkdtemp(join(tmpdir(), "auto-mode-padded-external-patch-"))
+      const base = await mkExternalTemp("auto-mode-padded-external-patch-")
       const project = join(base, "project")
       const external = join(base, "external")
       await mkdir(project)
@@ -1679,7 +1666,7 @@ describe("v2 tool names and fields", () => {
   })
 
   test("reviews a v2 patch whose move destination escapes the project", async () => {
-    const base = await mkdtemp(join(tmpdir(), "auto-mode-v2-patch-ext-"))
+    const base = await mkExternalTemp("auto-mode-v2-patch-ext-")
     const project = join(base, "project")
     const external = join(base, "external")
     await mkdir(project)
