@@ -2093,6 +2093,36 @@ describe("system scratch directory", () => {
     await hooks.permissionHooks["evaluate"]?.(editEvent as never)
     expect(editEvent.effect).toBe("allow")
   })
+
+  test("scratch targets do not carry the external-path signal", async () => {
+    const { hooks, state } = await makeHooks()
+    const scratchFile = join(tmpdir(), `auto-mode-signal-${process.pid}.txt`)
+
+    await executeBefore(hooks, "shell", { command: `cat ${scratchFile}` })
+
+    expect(state.promptCalls).toBe(1) // still model-reviewed (cat is not static-allowed)
+    expect(state.reviewerRequests[0]).not.toContain("external-path")
+  })
+
+  test("reviews a scratch read without the external-path signal", async () => {
+    const { hooks, state } = await makeHooks()
+    const scratchFile = join(tmpdir(), `auto-mode-signal-read-${process.pid}.txt`)
+
+    await executeBefore(hooks, "read", { path: scratchFile })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).not.toContain("external-path")
+  })
+
+  test("does not flag a scratch working directory as external", async () => {
+    const { hooks, state } = await makeHooks()
+    const dir = await mkdtemp(join(tmpdir(), "auto-mode-scratch-cwd-"))
+
+    await executeBefore(hooks, "shell", { command: "ls", workdir: dir })
+
+    expect(state.promptCalls).toBe(1)
+    expect(state.reviewerRequests[0]).not.toContain("working directory is outside the project")
+  })
 })
 
 describe("tri-state ask verdict", () => {
