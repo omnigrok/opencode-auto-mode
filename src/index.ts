@@ -1382,11 +1382,14 @@ export default Plugin.define({
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       // A tool-hook decision for this exact call: apply it so an allowed call
       // never prompts and an uncertain one prompts with the reviewer's reason.
+      // One write raises two permission requests under the same call id
+      // (external_directory, then edit — measured via hook trace 2027-01-01),
+      // so the entry must answer every request for that call; the TTL sweep
+      // in defer() bounds how long it lingers.
       const callId = event.source?.id
       const pending = callId ? pendingAsks.get(callId) : undefined
       void trace("eval", { action: event.action, sourceId: callId ?? null, mapHit: Boolean(pending) })
       if (pending && callId) {
-        pendingAsks.delete(callId)
         event.effect = pending.decision.verdict
         if (pending.decision.verdict !== "allow") event.message = pending.decision.reason
         return
