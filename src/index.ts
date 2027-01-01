@@ -1213,6 +1213,30 @@ export default Plugin.define({
 
     async function handlePermissionEvent(request: PermissionAskedRequest) {
       if (!REVIEW_PERMISSIONS.has(request.action)) return
+      // The tool hook already reviewed this exact call; its deferred verdict
+      // answers the request here too. Re-reviewing would double the model
+      // cost and can diverge from the verdict the evaluate hook is applying
+      // (measured 2027-01-01: serialized + raw entries ~2s apart for one
+      // call). Only a call without a pending verdict falls through to the
+      // event-only review path.
+      const pending = request.callID ? pendingAsks.get(request.callID) : undefined
+      if (pending) {
+        if (pending.decision.verdict !== "ask") {
+          try {
+            await ctx.permission.reply({
+              sessionID: request.sessionID,
+              requestID: request.requestID,
+              decision: pending.decision.verdict === "allow" ? "once" : "reject",
+            })
+          } catch (error) {
+            await log("debug", "Permission was answered before the event handler applied the verdict", {
+              requestID: request.requestID,
+              error: errorMessage(error),
+            })
+          }
+        }
+        return
+      }
       // Measured runtime shape: the command arrives in resources[0];
       // metadata.command only when a host supplies it.
       const fromMetadata = typeof request.metadata?.command === "string" ? request.metadata.command.trim() : ""
