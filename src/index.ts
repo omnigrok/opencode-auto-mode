@@ -389,7 +389,9 @@ async function inspectToolPaths(tool: string, args: Record<string, unknown>, dir
   }
   const targets = await Promise.all([...new Set(pathValues)].map((v) => canonicalizeTarget(v, directory, canonicalWorkspace)))
   const scratch = await Promise.all(targets.map((t) => isSystemScratch(t.canonical)))
-  return { external: targets.some((t) => t.external), scratch: targets.length > 0 && scratch.every(Boolean), ambiguous: ambiguousShellSyntax || targets.some((t) => t.ambiguous), targets: targets.map(({ input, canonical }) => ({ input, canonical })) }
+  // Scratch roots never count as external; external counts every non-scratch
+  // outside target, so one genuine escape disqualifies the whole call.
+  return { external: targets.some((t, index) => t.external && !scratch[index]), scratch: targets.length > 0 && scratch.every(Boolean), ambiguous: ambiguousShellSyntax || targets.some((t) => t.ambiguous), targets: targets.map(({ input, canonical }) => ({ input, canonical })) }
 }
 
 function serializedPathTargets(pi: PathInspection) {
@@ -1323,7 +1325,8 @@ export default Plugin.define({
       const operation = serialized.text
       if (effectiveCwd) {
         const local = relative(canonicalWorkspace, effectiveCwd)
-        if (local === ".." || local.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(local)) {
+        const outside = local === ".." || local.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(local)
+        if (outside && !(await isSystemScratch(effectiveCwd))) {
           analysis.behaviors.push("external-path: effective Bash working directory is outside the project")
         }
       }
