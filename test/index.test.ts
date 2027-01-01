@@ -1105,6 +1105,26 @@ describe("pre-execution review", () => {
       ).rejects.toThrow("cannot safely review incomplete edit arguments")
       expect(state.promptCalls).toBe(0)
     })
+
+    // Agent-friction class (measured 2027-01-01, session ses_d2c9e634: twelve
+    // blocked writes/edits in one session): benign code assigns to identifiers
+    // containing key/token/etc. The block stays fail-closed, but the message
+    // must name the shape and line so the agent can fix it in one pass.
+    test("names the redacted shape and line in the block message", async () => {
+      const { hooks } = await makeHooks()
+      const content = frag("ke", "y = f'model.language_model.layers.11.self_attn.q_proj.weight'")
+      await expect(
+        executeBefore(hooks, "write", { path: "/workspace/project/merge.py", content }),
+      ).rejects.toThrow(/line 1: secret-shaped assignment 'key'/)
+    })
+
+    test("names literal credential shapes in the block message", async () => {
+      const { hooks } = await makeHooks()
+      const content = frag("sk-", "abc1234567890123456789012345")
+      await expect(
+        executeBefore(hooks, "write", { path: "/workspace/project/keys.txt", content }),
+      ).rejects.toThrow(/line 1: provider token literal/)
+    })
   })
 
   test("redacts secrets from canonical path annotations", async () => {
