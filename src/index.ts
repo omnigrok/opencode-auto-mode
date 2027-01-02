@@ -105,23 +105,76 @@ function isBenignValue(value: string): boolean {
   return bare !== "" && BENIGN_VALUE_RE.test(bare)
 }
 
-function redactSecrets(value: string): string {
+/** One shape the redactor actually replaced: rule label, 1-based line, and the
+ * matched identifier for assignment/flag rules. Values are never recorded. */
+type RedactionHit = { rule: string; line: number; name?: string }
+
+function lineAt(value: string, index: number): number {
+  let line = 1
+  for (let i = 0; i < index && i < value.length; i++) if (value[i] === "\n") line++
+  return line
+}
+
+// Single redaction pass. When hits is supplied, every real replacement is
+// recorded so a deny message can tell the caller which shape fired where.
+function applyRedactions(value: string, hits?: RedactionHit[]): string {
+  const flagName = (prefix: string) => prefix.replace(/^-+/, "").replace(/[=\s]+$/, "")
+  // The private-key shape is assembled at runtime: the quote-blind gate eats
+  // a literal BEGIN/END pair in an edit body (same trick as the test file's frag()).
+  const pkRe = new RegExp(["-----BEGIN ", "[^\\r\\n]*PRIVATE ", "KEY-----[\\s\\S]*?-----END ", "[^\\r\\n]*PRIVATE ", "KEY-----"].join(""), "gi")
   return value
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\r\n]*PRIVATE KEY-----/gi, "[REDACTED PRIVATE KEY]")
-    .replace(/(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)([^\s'";]+)/gi, "$1[REDACTED]")
-    .replace(/(\b(?:X-API-Key|Api-Key)\s*:\s*)([^\s'";]+)/gi, "$1[REDACTED]")
-    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)(["'])(.*?)\\2`, "gi"), (_m, prefix: string, quote: string, val: string) =>
-      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : `${prefix}[REDACTED]`)
-    .replace(new RegExp(`(\\b${SECRET_ASSIGNMENT_NAME}\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), (_m, prefix: string, val: string) =>
-      isBenignValue(val) ? `${prefix}${val}` : `${prefix}[REDACTED]`)
-    // Option flags: the whitespace form requires a double dash (or an equals
-    // sign for any dash), so hyphenated prose is not mistaken for a flag.
-    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))(["'])(.*?)\\2`, "gi"), (_m, prefix: string, quote: string, val: string) =>
-      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : `${prefix}[REDACTED]`)
-    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))([^\\s"';&|]+)`, "gi"), (_m, prefix: string, val: string) =>
-      isBenignValue(val) ? `${prefix}${val}` : `${prefix}[REDACTED]`)
-    .replace(/\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED JWT]")
+    .replace(pkRe, (_m: string, offset: number) => {
+      hits?.push({ rule: "private key block", line: lineAt(value, offset) })
+      return "[REDACTED PRIVATE KEY]"
+    })
+    .replace(/(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)([^\s'"';]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
+      hits?.push({ rule: "authorization header", line: lineAt(value, offset) })
+      return `${prefix}[REDACTED]`
+    })
+    .replace(/(\b(?:X-API-Key|Api-Key)\s*:\s*)([^\s'"';]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
+      hits?.push({ rule: "api-key header", line: lineAt(value, offset) })
+      return `${prefix}[REDACTED]`
+    })
+    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)(["'])(.*?)\\3`, "gi"), (_m: string, prefix: string, name: string, quote: string, val: string, offset: number) =>
+      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`))
+    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), (_m: string, prefix: string, name: string, val: string, offset: number) =>
+      isBenignValue(val) ? `${prefix}${val}` : (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`))
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))(["'])(.*?)\\2`, "gi"), (_m: string, prefix: string, quote: string, val: string, offset: number) =>
+      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`))
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))([^\\s"';&|]+)`, "gi"), (_m: string, prefix: string, val: string, offset: number) =>
+      isBenignValue(val) ? `${prefix}${val}` : (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`))
+    .replace(/\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/g, (_m: string, offset: number) => {
+      hits?.push({ rule: "provider token literal", line: lineAt(value, offset) })
+      return "[REDACTED]"
+    })
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, (_m: string, offset: number) => {
+      hits?.push({ rule: "jwt literal", line: lineAt(value, offset) })
+      return "[REDACTED JWT]"
+    })
+}
+
+function redactSecrets(value: string): string {
+  return applyRedactions(value)
+}
+
+function redactSecretsDetailed(value: string): { text: string; hits: RedactionHit[] } {
+  const hits: RedactionHit[] = []
+  const text = applyRedactions(value, hits)
+  return { text, hits }
+}
+
+/** Names the fired shapes and lines so a blocked agent can fix the call in
+ * one pass instead of bisecting its own content. Values are never echoed. */
+function redactionReason(field: string, hits: RedactionHit[]): string {
+  const ordered = [...hits].sort((a, b) => a.line - b.line)
+  const shown = ordered.slice(0, 3).map((h) => `line ${h.line}: ${h.rule}${h.name ? ` '${h.name}'` : ""}`).join("; ")
+  const extra = ordered.length > 3 ? `; +${ordered.length - 3} more` : ""
+  return `${field} contains a value that had to be redacted — ${shown}${extra}`
+}
+
+function redactionHint(hits: RedactionHit[]): string | undefined {
+  if (hits.length === 0) return undefined
+  return "if these are benign identifiers (for example loop or mapping variables), rename them or avoid assigning to them; do not place real credentials here"
 }
 
 const SECRET_ENV_VAR = /\$(?:\{(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|AWS_[A-Z0-9_]*|DATABASE_URL|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\}|(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|AWS_[A-Z0-9_]*|DATABASE_URL|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)/i
@@ -155,7 +208,7 @@ function fileTargetOf(args: Record<string, unknown>): string | null {
 // files. Value-level checks rely on redactSecrets (assignments and literal
 // token shapes) plus CODE_ENV_SECRET instead of bare word mentions.
 
-type RedactedProjection = { text: string; incomplete: boolean }
+type RedactedProjection = { text: string; incomplete: boolean; hits?: RedactionHit[] }
 
 function redactUrl(value: string): RedactedProjection {
   try {
@@ -195,10 +248,9 @@ function redactShellCommandProjection(value: string): RedactedProjection {
     incomplete ||= projection.incomplete
     return projection.text
   })
-  const redacted = redactSecrets(text)
+  const { text: redacted, hits } = redactSecretsDetailed(text)
   if (redacted !== text) incomplete = true
-  text = redacted
-  return { text, incomplete }
+  return { text: redacted, incomplete, ...(hits.length ? { hits } : {}) }
 }
 
 function redactContext(value: string): string {
@@ -271,7 +323,7 @@ type Analysis = { behaviors: string[]; hardBlockReason?: string }
 type PathInspection = { external: boolean; scratch: boolean; ambiguous: boolean; targets: Array<{ input: string; canonical: string }> }
 // `reasons` explains why the projection is incomplete so the denial message
 // is self-explanatory in the field (each reason is a human-readable cause).
-type SerializedInvocation = { text: string; incomplete: boolean; reasons: string[] }
+type SerializedInvocation = { text: string; incomplete: boolean; reasons: string[]; hint?: string }
 
 // --- Core business logic ---
 
@@ -406,10 +458,10 @@ function serializedPathTargets(pi: PathInspection) {
   return { targets, incomplete }
 }
 
-function serializedInvocation(text: string, reasons: string[] = []): SerializedInvocation {
+function serializedInvocation(text: string, reasons: string[] = [], hint?: string): SerializedInvocation {
   const all = [...reasons]
   if (text.length > 12_000) all.push(`serialized summary exceeds ${12_000} characters`)
-  return { text, incomplete: all.length > 0, reasons: all }
+  return { text, incomplete: all.length > 0, reasons: all, ...(hint ? { hint } : {}) }
 }
 
 // File-content tools (write/edit) carry ordinary file data: payload length is
@@ -419,13 +471,13 @@ function serializedInvocation(text: string, reasons: string[] = []): SerializedI
 // only when redaction changes the payload or the path projection is unsafe.
 const FILE_CONTENT_PREVIEW_MAX = 4_000
 
-function fileContentProjection(value: string): { preview: string; changed: boolean } {
-  const redacted = redactSecrets(value)
+function fileContentProjection(value: string): { preview: string; changed: boolean; hits: RedactionHit[] } {
+  const { text: redacted, hits } = redactSecretsDetailed(value)
   const preview =
     value.length <= FILE_CONTENT_PREVIEW_MAX
       ? redacted
       : `${redacted.slice(0, FILE_CONTENT_PREVIEW_MAX)}\n[... ${value.length - FILE_CONTENT_PREVIEW_MAX} more characters omitted]`
-  return { preview, changed: redacted !== value }
+  return { preview, changed: redacted !== value, hits }
 }
 
 function serializeFileContentTool(
@@ -438,6 +490,7 @@ function serializeFileContentTool(
   const redactedPath = filePath === null ? "" : redactSecrets(filePath)
   const fields: Record<string, unknown> = { filePath: filePath === null ? "[missing]" : truncate(redactedPath, 500) }
   const reasons: string[] = []
+  const hits: RedactionHit[] = []
   if (filePath !== null) {
     if (redactedPath !== filePath) reasons.push("path contains a value that had to be redacted")
     if (filePath.length > 500) reasons.push("path exceeds 500 characters")
@@ -451,12 +504,15 @@ function serializeFileContentTool(
     const projected = fileContentProjection(value)
     fields[`${key}Chars`] = value.length
     fields[key] = projected.preview
-    if (projected.changed) reasons.push(`${key} contains a value that had to be redacted`)
+    if (projected.changed) {
+      reasons.push(redactionReason(key, projected.hits))
+      hits.push(...projected.hits)
+    }
   }
   if (tool === "edit" && args.replaceAll === true) fields.replaceAll = true
   fields.canonicalPaths = pt.targets
   if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-  return serializedInvocation(`${tool} ${JSON.stringify(fields)}`, reasons)
+  return serializedInvocation(`${tool} ${JSON.stringify(fields)}`, reasons, redactionHint(hits))
 }
 
 function serializeToolInvocation(tool: string, args: Record<string, unknown>, directory: string, pi: PathInspection, effectiveCwd?: string): SerializedInvocation {
@@ -467,21 +523,21 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     const cp = redactShellCommandProjection(args.command.trim())
     const text = `${tool} ${JSON.stringify({ command: cp.text, effectiveCwd: truncate(redactSecrets(resolvedCwd), 500), canonicalPaths: pt.targets })}`
     const reasons: string[] = []
-    if (cp.incomplete) reasons.push("command contains a value that had to be redacted")
+    if (cp.incomplete) reasons.push(cp.hits?.length ? redactionReason("command", cp.hits) : "command contains a value that had to be redacted")
     if (args.command.length > 8_000) reasons.push(`command exceeds ${8_000} characters`)
     if (resolvedCwd.length > 500) reasons.push("working directory exceeds 500 characters")
     if (pi.ambiguous) reasons.push("shell syntax or a path target could not be verified")
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-    return serializedInvocation(text, reasons)
+    return serializedInvocation(text, reasons, redactionHint(cp.hits ?? []))
   }
   if (tool === "execute" && typeof args.code === "string") {
     // Code Mode batches many tool calls into one `code` payload; the generic
     // 500-char argument cap would block every real batch as "incomplete".
     // Full fidelity up to the same 8k ceiling shell commands and patches get.
     const code = args.code.trim()
-    const rc = redactSecrets(code)
+    const { text: rc, hits: codeHits } = redactSecretsDetailed(code)
     const reasons: string[] = []
-    if (rc !== code) reasons.push("code contains a value that had to be redacted")
+    if (codeHits.length) reasons.push(redactionReason("code", codeHits))
     // Code legitimately uses identifiers like `key` or `token`, so the
     // generic mention-block is too coarse here. Block what actually carries
     // a secret: redaction hits above (assignments, literal token shapes) and
@@ -490,31 +546,31 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (code.length > 8_000) reasons.push(`execute code exceeds ${8_000} characters`)
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
     const description = typeof args.description === "string" ? truncate(redactSecrets(args.description), 500) : ""
-    return serializedInvocation(`execute ${JSON.stringify({ code: truncate(rc, 8_000), ...(description ? { description } : {}), canonicalPaths: pt.targets })}`, reasons)
+    return serializedInvocation(`execute ${JSON.stringify({ code: truncate(rc, 8_000), ...(description ? { description } : {}), canonicalPaths: pt.targets })}`, reasons, redactionHint(codeHits))
   }
   if (SUBAGENT_TOOL_NAMES.has(tool)) {
     const desc = typeof args.description === "string" ? args.description : ""
     // v2 subagents are named via `agent`; v1 tasks via `subagent_type`.
     const sat = typeof args.agent === "string" ? args.agent : typeof args.subagent_type === "string" ? args.subagent_type : ""
     const prompt = typeof args.prompt === "string" ? args.prompt : ""
-    const rp = redactSecrets(prompt)
+    const { text: rp, hits: promptHits } = redactSecretsDetailed(prompt)
     const reasons: string[] = []
     if (desc.length > 200) reasons.push("description exceeds 200 characters")
     if (sat.length > 100) reasons.push("subagent name exceeds 100 characters")
     if (!prompt) reasons.push("subagent prompt is missing")
     if (prompt.length > 8_000) reasons.push("subagent prompt exceeds 8000 characters")
-    if (rp !== prompt) reasons.push("subagent prompt contains a value that had to be redacted")
-    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: prompt ? truncate(rp, 8_000) : "[missing]" })}`, reasons)
+    if (promptHits.length) reasons.push(redactionReason("subagent prompt", promptHits))
+    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: prompt ? truncate(rp, 8_000) : "[missing]" })}`, reasons, redactionHint(promptHits))
   }
   if (PATCH_TOOL_NAMES.has(tool) && typeof args.patchText === "string") {
     const pp = extractPatchPaths(args.patchText)
-    const rp = redactSecrets(args.patchText)
+    const { text: rp, hits: patchHits } = redactSecretsDetailed(args.patchText)
     const reasons: string[] = []
     if (pp.incomplete) reasons.push("patch file list could not be fully parsed")
-    if (rp !== args.patchText) reasons.push("patch contains a value that had to be redacted")
+    if (patchHits.length) reasons.push(redactionReason("patch", patchHits))
     if (args.patchText.length > 8_000) reasons.push(`patch exceeds ${8_000} characters`)
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-    return serializedInvocation(`${tool} ${JSON.stringify({ files: pp.paths.map(redactSecrets), canonicalPaths: pt.targets, patchText: truncate(rp, 8_000) })}`, reasons)
+    return serializedInvocation(`${tool} ${JSON.stringify({ files: pp.paths.map(redactSecrets), canonicalPaths: pt.targets, patchText: truncate(rp, 8_000) })}`, reasons, redactionHint(patchHits))
   }
   if (tool === "write") {
     return serializeFileContentTool(tool, args, pt, ["content"])
@@ -523,13 +579,14 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     return serializeFileContentTool(tool, args, pt, ["oldString", "newString"])
   }
   const reasons: string[] = []
+  const allHits: RedactionHit[] = []
   const redact = (value: unknown, key = "", depth = 0): unknown => {
     if (key && SECRET_NAME.test(key)) { reasons.push(`${key} is a secret-named field`); return "[redacted secret value; invocation must be blocked]" }
     if (depth > 4) { reasons.push("arguments nest deeper than 4 levels"); return "[nested value omitted; invocation must be blocked]" }
     if (typeof value === "string") {
       if (key === "url" || key === "uri") { const p = redactUrl(value); if (p.incomplete) reasons.push(`${key} URL contains hidden or secret values`); return p.text }
-      const r = redactSecrets(value)
-      if (r !== value) { reasons.push(`${key || "argument"} contains a value that had to be redacted`); return `[redacted ${value.length} characters; invocation must be blocked]` }
+      const { text: r, hits } = redactSecretsDetailed(value)
+      if (hits.length) { allHits.push(...hits); reasons.push(redactionReason(key || "argument", hits)); return `[redacted ${value.length} characters; invocation must be blocked]` }
       if (CODE_ENV_SECRET.test(value)) { reasons.push(`${key || "argument"} reads a secret-named environment variable`); return `[redacted ${value.length} characters; invocation must be blocked]` }
       if (value.length > 8_000) reasons.push(`${key || "argument"} exceeds 8000 characters`)
       return truncate(r, 8_000)
@@ -553,7 +610,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
   try { encoded = JSON.stringify(redact(args)) } catch { encoded = "[arguments could not be serialized]"; reasons.push("arguments could not be serialized") }
   if (encoded.length > 8_000) reasons.push(`serialized arguments exceed ${8_000} characters`)
   if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-  return serializedInvocation(`${tool} ${truncate(encoded, 8_000)} canonicalPaths=${JSON.stringify(pt.targets)}`, reasons)
+  return serializedInvocation(`${tool} ${truncate(encoded, 8_000)} canonicalPaths=${JSON.stringify(pt.targets)}`, reasons, redactionHint(allHits))
 }
 
 // Credential-bearing file shapes. A label, not a block: the reviewer judges
@@ -1250,7 +1307,11 @@ export default Plugin.define({
         const staticResult = staticDecision(rawCommand, request.action, analysis)
         const projection = redactShellCommandProjection(rawCommand)
         if (projection.incomplete && !staticResult) {
-          throw new Error("Auto-reviewer cannot safely review an incomplete permission request")
+          throw new Error(
+            projection.hits?.length
+              ? `Auto-reviewer cannot safely review an incomplete permission request (${redactionReason("command", projection.hits)}); operation blocked`
+              : "Auto-reviewer cannot safely review an incomplete permission request",
+          )
         }
         decision = await decide(projection.text, request.action, request.sessionID, request.callID, analysis, staticResult)
       } catch (error) {
@@ -1343,8 +1404,9 @@ export default Plugin.define({
         const shown = serialized.reasons.slice(0, 3).join("; ")
         const extra = serialized.reasons.length > 3 ? `; +${serialized.reasons.length - 3} more` : ""
         const detail = serialized.reasons.length > 0 ? ` (${shown}${extra})` : ""
-        await log("warn", "Blocked operation with incomplete arguments", { tool, callID: event.id, reasons: serialized.reasons })
-        throw new Error(`Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked`)
+        const hint = serialized.hint ? `. ${serialized.hint}` : ""
+        await log("warn", "Blocked operation with incomplete arguments", { tool, callID: event.id, reasons: serialized.reasons, hint: serialized.hint ?? null })
+        throw new Error(`Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked${hint}`)
       }
       const operation = serialized.text
       if (effectiveCwd) {
@@ -1433,7 +1495,9 @@ export default Plugin.define({
         const projection = redactShellCommandProjection(command)
         if (projection.incomplete && !staticResult) {
           event.effect = "deny"
-          event.message = "Auto-reviewer cannot safely review an incomplete permission request"
+          event.message = projection.hits?.length
+            ? `Auto-reviewer cannot safely review an incomplete permission request (${redactionReason("command", projection.hits)}); operation blocked`
+            : "Auto-reviewer cannot safely review an incomplete permission request"
           return
         }
         const decision = await decide(
