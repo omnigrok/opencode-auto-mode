@@ -105,6 +105,29 @@ function isBenignValue(value: string): boolean {
   return bare !== "" && BENIGN_VALUE_RE.test(bare)
 }
 
+// A secret word must appear as a delimited segment or a camelCase word, not as
+// an arbitrary substring: `api_key`, `apiKey`, and `AWS_SECRET_ACCESS_KEY` are
+// secret-shaped, but `monkey`, `akeys`, and `tokenizer` are ordinary identifiers
+// that merely contain "key" or "token". DATABASE_URL and AWS_ prefixes stay
+// unconditional (DATABASE_URL carries credentials without a secret-word segment).
+const SENSITIVE_WORDS = new Set(["secret", "token", "key", "credential", "password", "passwd", "private", "dsn"])
+
+function isSecretName(name: string): boolean {
+  if (/^(?:DATABASE_URL|AWS_[A-Z0-9_]+)$/i.test(name)) return true
+  if (name.toLowerCase().split(/[_-]/).some((s) => SENSITIVE_WORDS.has(s))) return true
+  return name.split(/(?<=[a-z0-9])(?=[A-Z])/).some((s) => SENSITIVE_WORDS.has(s.toLowerCase()))
+}
+
+// Values that are recognizable code rather than a secret literal: f-strings,
+// lambdas, calls, and collection literals. An f-string or lambda bound to a
+// variable named key is benign computation, not the assignment of a secret. A
+// real secret interpolated into one of these is still caught by the
+// name-independent literal patterns and by the model reviewer.
+function isCodeConstructValue(value: string): boolean {
+  const t = value.trim()
+  return /^[frb]{1,2}$/i.test(t) || /^lambda\b/.test(t) || /^[A-Za-z_][A-Za-z0-9_.$]*\s*\(/.test(t) || /^[\[{]/.test(t)
+}
+
 /** One shape the redactor actually replaced: rule label, 1-based line, and the
  * matched identifier for assignment/flag rules. Values are never recorded. */
 type RedactionHit = { rule: string; line: number; name?: string }
@@ -122,6 +145,12 @@ function applyRedactions(value: string, hits?: RedactionHit[]): string {
   // The private-key shape is assembled at runtime: the quote-blind gate eats
   // a literal BEGIN/END pair in an edit body (same trick as the test file's frag()).
   const pkRe = new RegExp(["-----BEGIN ", "[^\\r\\n]*PRIVATE ", "KEY-----[\\s\\S]*?-----END ", "[^\\r\\n]*PRIVATE ", "KEY-----"].join(""), "gi")
+  // Quoted values are data (a string literal): flag them when the name is
+  // secret-shaped. Unquoted values are code: skip recognizable code constructs
+  // (f-string prefixes, lambdas, calls, collections). An f-string bound to a
+  // name like key computes rather than assigning a secret, and never matches
+  // the quoted regex because the f precedes the quote — the unquoted
+  // lone-prefix check owns it.
   return value
     .replace(pkRe, (_m: string, offset: number) => {
       hits?.push({ rule: "private key block", line: lineAt(value, offset) })
@@ -135,14 +164,22 @@ function applyRedactions(value: string, hits?: RedactionHit[]): string {
       hits?.push({ rule: "api-key header", line: lineAt(value, offset) })
       return `${prefix}[REDACTED]`
     })
-    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)(["'])(.*?)\\3`, "gi"), (_m: string, prefix: string, name: string, quote: string, val: string, offset: number) =>
-      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`))
-    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), (_m: string, prefix: string, name: string, val: string, offset: number) =>
-      isBenignValue(val) ? `${prefix}${val}` : (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`))
-    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))(["'])(.*?)\\2`, "gi"), (_m: string, prefix: string, quote: string, val: string, offset: number) =>
-      isBenignValue(val) ? `${prefix}${quote}${val}${quote}` : (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`))
-    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))([^\\s"';&|]+)`, "gi"), (_m: string, prefix: string, val: string, offset: number) =>
-      isBenignValue(val) ? `${prefix}${val}` : (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`))
+    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)(["'])(.*?)\\3`, "gi"), (match: string, prefix: string, name: string, quote: string, val: string, offset: number) =>
+      isSecretName(name) && !isBenignValue(val)
+        ? (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`)
+        : match)
+    .replace(new RegExp(`(\\b(${SECRET_ASSIGNMENT_NAME})\\b\\s*[:=]\\s*)([^\\s"';&|]+)`, "gi"), (match: string, prefix: string, name: string, val: string, offset: number) =>
+      isSecretName(name) && !isBenignValue(val) && !isCodeConstructValue(val)
+        ? (hits?.push({ rule: "secret-shaped assignment", line: lineAt(value, offset), name }), `${prefix}[REDACTED]`)
+        : match)
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))(["'])(.*?)\\2`, "gi"), (match: string, prefix: string, quote: string, val: string, offset: number) =>
+      isSecretName(flagName(prefix)) && !isBenignValue(val)
+        ? (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`)
+        : match)
+    .replace(new RegExp(`((?:--${SECRET_OPTION_NAME}(?:=|\\s+)|-${SECRET_OPTION_NAME}=))([^\\s"';&|]+)`, "gi"), (match: string, prefix: string, val: string, offset: number) =>
+      isSecretName(flagName(prefix)) && !isBenignValue(val) && !isCodeConstructValue(val)
+        ? (hits?.push({ rule: "secret-shaped flag", line: lineAt(value, offset), name: flagName(prefix) }), `${prefix}[REDACTED]`)
+        : match)
     .replace(/\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/g, (_m: string, offset: number) => {
       hits?.push({ rule: "provider token literal", line: lineAt(value, offset) })
       return "[REDACTED]"
