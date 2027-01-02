@@ -127,11 +127,11 @@ function applyRedactions(value: string, hits?: RedactionHit[]): string {
       hits?.push({ rule: "private key block", line: lineAt(value, offset) })
       return "[REDACTED PRIVATE KEY]"
     })
-    .replace(/(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)([^\s'"';]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
+    .replace(/(\bAuthorization\s*:\s*(?:Bearer|Basic)\s+)([^\s'";]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
       hits?.push({ rule: "authorization header", line: lineAt(value, offset) })
       return `${prefix}[REDACTED]`
     })
-    .replace(/(\b(?:X-API-Key|Api-Key)\s*:\s*)([^\s'"';]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
+    .replace(/(\b(?:X-API-Key|Api-Key)\s*:\s*)([^\s'";]+)/gi, (_m: string, prefix: string, _val: string, offset: number) => {
       hits?.push({ rule: "api-key header", line: lineAt(value, offset) })
       return `${prefix}[REDACTED]`
     })
