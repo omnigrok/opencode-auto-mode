@@ -76,7 +76,14 @@ over-blocking, and approval fatigue is the cost of asking about everything.
   identifier in the deny message and are recorded in the review log. The
   benign-identifier class (an f-string assigned to a variable named key in
   ordinary code) produced twelve consecutive blocks in one session with the
-  agent unable to see what tripped it. The deny message is diagnostic, not
+  agent unable to see what tripped it. The scanner now excludes this class at
+   the source: a secret word must be a delimited segment or a camelCase word
+   (not an arbitrary substring), and values that are recognizable code
+   constructs — f-strings, lambdas, calls, collections — are not secrets
+   (quoted values are data, unquoted ones are code). Narrow residuals (unknown-
+   format secrets in undelimited all-lowercase names; secrets interpolated into
+   code-construct values) are backstopped by the name-independent literal
+   patterns and the model reviewer. The deny message is diagnostic, not
   prescriptive: it reports what fired so the agent decides how to proceed, and
   never directs a rename or restructure — telling the agent what to do would
   let a heuristic reviewer point work the wrong way (A5) and invite renaming
