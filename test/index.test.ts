@@ -1084,6 +1084,13 @@ describe("pre-execution review", () => {
       ["hyphenated prose", frag("2k-to", "ken joint prompt diluted the scale")],
       ["single-dash flag in prose", frag("-to", "ken value in prose")],
       ["bare double-dash flag (no value)", frag("--to", "ken")],
+      // Benign-identifier class (session ses_d2c9e634): ordinary code that
+      // assigns to a key/token-named variable must reach the reviewer, not
+      // trip the secret-assignment gate.
+      ["key + f-string value", frag("key", " = f'model.weight'")],
+      ["key + lambda value", frag("key", " = lambda k: k.id")],
+      ["akeys + call value", frag("akeys", " = list(af.keys())")],
+      ["monkey + numeric value", frag("monkey", " = 3")],
     ])("passes benign shape: %s", async (_name, content) => {
       const { hooks, state } = await makeHooks("ALLOW: benign redaction shape")
       await executeBefore(hooks, "edit", { path: "/workspace/project/x.ts", oldString: "placeholder", newString: content })
@@ -1112,10 +1119,10 @@ describe("pre-execution review", () => {
     // must name the shape and line so the agent can fix it in one pass.
     test("names the redacted shape and line in the block message", async () => {
       const { hooks } = await makeHooks()
-      const content = frag("ke", "y = f'model.language_model.layers.11.self_attn.q_proj.weight'")
+      const content = frag("token", " = hunter2pass")
       await expect(
         executeBefore(hooks, "write", { path: "/workspace/project/merge.py", content }),
-      ).rejects.toThrow(/line 1: secret-shaped assignment 'key'/)
+      ).rejects.toThrow(/line 1: secret-shaped assignment 'token'/)
     })
 
     test("names literal credential shapes in the block message", async () => {
@@ -1136,7 +1143,7 @@ describe("pre-execution review", () => {
         reviewMode: "jev",
         jevRefusalLog: logFile,
       })
-      const content = frag("ke", "y = f'model.language_model.layers.11.self_attn.q_proj.weight'")
+      const content = frag("token", " = hunter2pass")
 
       await expect(
         executeBefore(hooks, "write", { path: "/workspace/project/merge.py", content }),
