@@ -1099,7 +1099,7 @@ export default Plugin.define({
 
     // Pre-model blocks never reach callJev, so they are recorded here: the
     // refusal log is the substrate T9's review-pattern summary reads, and
-    // hint-guided retries after a redaction block must stay visible.
+    // retries after a redaction block must stay visible to it.
     async function logBlockedInvocation(permission: string, commandText: string, message: string, behaviors: string[], target?: string) {
       if (!jevConfig) return
       await logRefusal({
