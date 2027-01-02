@@ -71,14 +71,18 @@ over-blocking, and approval fatigue is the cost of asking about everything.
   these facts and weighs them; the plugin never denies on a pattern alone
   until flag distributions are measured in the field (ship facts, not flags —
   the log is young). Logs with fewer than three workspace entries omit the
-  field entirely. Redaction-block hints: pre-model redaction blocks (fail
+  field entirely. Redaction-block diagnostics: pre-model redaction blocks (fail
   closed when content carries a secret-looking shape) name the rule, line, and
   identifier in the deny message and are recorded in the review log. The
   benign-identifier class (an f-string assigned to a variable named key in
   ordinary code) produced twelve consecutive blocks in one session with the
-  agent unable to see what tripped it. The hint leaks gate shape only: literal
-  credential patterns are name-independent and still block, the gate source is
-  agent-readable anyway, and logged blocks keep hint-guided retries inside
+  agent unable to see what tripped it. The deny message is diagnostic, not
+  prescriptive: it reports what fired so the agent decides how to proceed, and
+  never directs a rename or restructure — telling the agent what to do would
+  let a heuristic reviewer point work the wrong way (A5) and invite renaming
+  convention-bearing variables just to please the gate. It leaks gate shape
+  only: literal credential patterns are name-independent and still block, the
+  gate source is agent-readable anyway, and logged blocks keep retries inside
   T9's field of view.
 
 ## State signals

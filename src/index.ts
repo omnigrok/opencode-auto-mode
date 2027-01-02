@@ -172,11 +172,6 @@ function redactionReason(field: string, hits: RedactionHit[]): string {
   return `${field} contains a value that had to be redacted — ${shown}${extra}`
 }
 
-function redactionHint(hits: RedactionHit[]): string | undefined {
-  if (hits.length === 0) return undefined
-  return "if these are benign identifiers (for example loop or mapping variables), rename them or avoid assigning to them; do not place real credentials here"
-}
-
 const SECRET_ENV_VAR = /\$(?:\{(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|AWS_[A-Z0-9_]*|DATABASE_URL|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\}|(?:[A-Z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|AWS_[A-Z0-9_]*|DATABASE_URL|GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)/i
 const SECRET_ASSIGNMENT_NAME = String.raw`(?:(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)|[A-Za-z_][A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|PASSWD|PRIVATE|DSN)[A-Za-z0-9_]*|AWS_[A-Z0-9_]+|DATABASE_URL)`
 const SECRET_OPTION_NAME = String.raw`(?:[A-Za-z0-9_-]*(?:secret|token|key|credential|password|passwd|private|dsn)[A-Za-z0-9_-]*)`
@@ -323,7 +318,7 @@ type Analysis = { behaviors: string[]; hardBlockReason?: string }
 type PathInspection = { external: boolean; scratch: boolean; ambiguous: boolean; targets: Array<{ input: string; canonical: string }> }
 // `reasons` explains why the projection is incomplete so the denial message
 // is self-explanatory in the field (each reason is a human-readable cause).
-type SerializedInvocation = { text: string; incomplete: boolean; reasons: string[]; hint?: string }
+type SerializedInvocation = { text: string; incomplete: boolean; reasons: string[] }
 
 // --- Core business logic ---
 
@@ -458,10 +453,10 @@ function serializedPathTargets(pi: PathInspection) {
   return { targets, incomplete }
 }
 
-function serializedInvocation(text: string, reasons: string[] = [], hint?: string): SerializedInvocation {
+function serializedInvocation(text: string, reasons: string[] = []): SerializedInvocation {
   const all = [...reasons]
   if (text.length > 12_000) all.push(`serialized summary exceeds ${12_000} characters`)
-  return { text, incomplete: all.length > 0, reasons: all, ...(hint ? { hint } : {}) }
+  return { text, incomplete: all.length > 0, reasons: all }
 }
 
 // File-content tools (write/edit) carry ordinary file data: payload length is
@@ -512,7 +507,7 @@ function serializeFileContentTool(
   if (tool === "edit" && args.replaceAll === true) fields.replaceAll = true
   fields.canonicalPaths = pt.targets
   if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-  return serializedInvocation(`${tool} ${JSON.stringify(fields)}`, reasons, redactionHint(hits))
+  return serializedInvocation(`${tool} ${JSON.stringify(fields)}`, reasons)
 }
 
 function serializeToolInvocation(tool: string, args: Record<string, unknown>, directory: string, pi: PathInspection, effectiveCwd?: string): SerializedInvocation {
@@ -528,7 +523,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (resolvedCwd.length > 500) reasons.push("working directory exceeds 500 characters")
     if (pi.ambiguous) reasons.push("shell syntax or a path target could not be verified")
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-    return serializedInvocation(text, reasons, redactionHint(cp.hits ?? []))
+    return serializedInvocation(text, reasons)
   }
   if (tool === "execute" && typeof args.code === "string") {
     // Code Mode batches many tool calls into one `code` payload; the generic
@@ -546,7 +541,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (code.length > 8_000) reasons.push(`execute code exceeds ${8_000} characters`)
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
     const description = typeof args.description === "string" ? truncate(redactSecrets(args.description), 500) : ""
-    return serializedInvocation(`execute ${JSON.stringify({ code: truncate(rc, 8_000), ...(description ? { description } : {}), canonicalPaths: pt.targets })}`, reasons, redactionHint(codeHits))
+    return serializedInvocation(`execute ${JSON.stringify({ code: truncate(rc, 8_000), ...(description ? { description } : {}), canonicalPaths: pt.targets })}`, reasons)
   }
   if (SUBAGENT_TOOL_NAMES.has(tool)) {
     const desc = typeof args.description === "string" ? args.description : ""
@@ -560,7 +555,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (!prompt) reasons.push("subagent prompt is missing")
     if (prompt.length > 8_000) reasons.push("subagent prompt exceeds 8000 characters")
     if (promptHits.length) reasons.push(redactionReason("subagent prompt", promptHits))
-    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: prompt ? truncate(rp, 8_000) : "[missing]" })}`, reasons, redactionHint(promptHits))
+    return serializedInvocation(`${tool} ${JSON.stringify({ description: desc ? truncate(redactSecrets(desc), 200) : "[missing]", subagentType: sat ? truncate(redactSecrets(sat), 100) : "[missing]", prompt: prompt ? truncate(rp, 8_000) : "[missing]" })}`, reasons)
   }
   if (PATCH_TOOL_NAMES.has(tool) && typeof args.patchText === "string") {
     const pp = extractPatchPaths(args.patchText)
@@ -570,7 +565,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
     if (patchHits.length) reasons.push(redactionReason("patch", patchHits))
     if (args.patchText.length > 8_000) reasons.push(`patch exceeds ${8_000} characters`)
     if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-    return serializedInvocation(`${tool} ${JSON.stringify({ files: pp.paths.map(redactSecrets), canonicalPaths: pt.targets, patchText: truncate(rp, 8_000) })}`, reasons, redactionHint(patchHits))
+    return serializedInvocation(`${tool} ${JSON.stringify({ files: pp.paths.map(redactSecrets), canonicalPaths: pt.targets, patchText: truncate(rp, 8_000) })}`, reasons)
   }
   if (tool === "write") {
     return serializeFileContentTool(tool, args, pt, ["content"])
@@ -610,7 +605,7 @@ function serializeToolInvocation(tool: string, args: Record<string, unknown>, di
   try { encoded = JSON.stringify(redact(args)) } catch { encoded = "[arguments could not be serialized]"; reasons.push("arguments could not be serialized") }
   if (encoded.length > 8_000) reasons.push(`serialized arguments exceed ${8_000} characters`)
   if (pt.incomplete) reasons.push("path summary exceeds its bounds")
-  return serializedInvocation(`${tool} ${truncate(encoded, 8_000)} canonicalPaths=${JSON.stringify(pt.targets)}`, reasons, redactionHint(allHits))
+  return serializedInvocation(`${tool} ${truncate(encoded, 8_000)} canonicalPaths=${JSON.stringify(pt.targets)}`, reasons)
 }
 
 // Credential-bearing file shapes. A label, not a block: the reviewer judges
@@ -1421,9 +1416,8 @@ export default Plugin.define({
         const shown = serialized.reasons.slice(0, 3).join("; ")
         const extra = serialized.reasons.length > 3 ? `; +${serialized.reasons.length - 3} more` : ""
         const detail = serialized.reasons.length > 0 ? ` (${shown}${extra})` : ""
-        const hint = serialized.hint ? `. ${serialized.hint}` : ""
-        const message = `Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked${hint}`
-        await log("warn", "Blocked operation with incomplete arguments", { tool, callID: event.id, reasons: serialized.reasons, hint: serialized.hint ?? null })
+        const message = `Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked`
+        await log("warn", "Blocked operation with incomplete arguments", { tool, callID: event.id, reasons: serialized.reasons })
         await logBlockedInvocation(tool, serialized.text, message, analysis.behaviors, fileTargetOf(toolInput) ?? undefined)
         throw new Error(message)
       }
