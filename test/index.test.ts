@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir, homedir } from "node:os"
 import { join } from "node:path"
 
@@ -1124,6 +1124,32 @@ describe("pre-execution review", () => {
       await expect(
         executeBefore(hooks, "write", { path: "/workspace/project/keys.txt", content }),
       ).rejects.toThrow(/line 1: provider token literal/)
+    })
+
+    // Pre-model blocks never reach callJev, so the refusal log has to record
+    // them here or T9's review-pattern summary stays blind to them.
+    test("records pre-model blocks in the refusal log", async () => {
+      const logFile = join(tmpdir(), `opencode-auto-mode-blocklog-${process.pid}.jsonl`)
+      const { hooks } = await makeHooks("ALLOW: unused", [], "/workspace/project", [], [], {}, {
+        enabled: true,
+        model: "openai/test-model",
+        reviewMode: "jev",
+        jevRefusalLog: logFile,
+      })
+      const content = frag("ke", "y = f'model.language_model.layers.11.self_attn.q_proj.weight'")
+
+      await expect(
+        executeBefore(hooks, "write", { path: "/workspace/project/merge.py", content }),
+      ).rejects.toThrow("cannot safely review incomplete write arguments")
+
+      const text = await readFile(logFile, "utf8")
+      const entries = text.trim().split("\n").map((line) => JSON.parse(line))
+      const last = entries[entries.length - 1]
+      expect(last.decision.verdict).toBe("deny")
+      expect(last.decision.source).toBe("static-block")
+      expect(last.permission).toBe("write")
+      expect(last.workspace).toBe("/workspace/project")
+      expect(last.target).toBe("/workspace/project/merge.py")
     })
   })
 

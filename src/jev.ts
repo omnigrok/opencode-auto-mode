@@ -21,7 +21,8 @@ export type JevConfig = {
 export type ReviewDecision = {
   verdict: "allow" | "deny" | "ask"
   reason: string
-  source: "llm"
+  /** "llm" for model reviews; "static-block" for pre-model denial gates. */
+  source: "llm" | "static-allow" | "static-block"
   /** Names of the decision-rule conditions that fired; for threshold calibration from the review log. */
   flags?: string[]
 }
@@ -446,7 +447,7 @@ function truncateReason(value: string): string {
 
 // ── Refusal logger ────────────────────────────────────────────────
 
-async function logRefusal(entry: RefusalLogEntry, config: JevConfig | null): Promise<void> {
+export async function logRefusal(entry: RefusalLogEntry, config: JevConfig | null): Promise<void> {
   if (!config?.refusalLogPath) return
   try {
     const line = JSON.stringify(entry) + "\n"

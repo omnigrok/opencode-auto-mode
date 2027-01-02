@@ -7,7 +7,7 @@ import type { Plugin as PluginNS } from "@opencode/plugin"
 import { Plugin } from "@opencode/plugin"
 
 import { scanShell } from "./shell-lex.js"
-import { resolveJevConfig, buildJevState, buildJevQuestions, reviewWithJev as jevReview } from "./jev.js"
+import { resolveJevConfig, buildJevState, buildJevQuestions, reviewWithJev as jevReview, logRefusal } from "./jev.js"
 
 type Context = PluginNS.Context
 
@@ -1102,6 +1102,23 @@ export default Plugin.define({
       jevConfig.refusalLogPath = "/tmp/jev-refusals.jsonl"
     }
 
+    // Pre-model blocks never reach callJev, so they are recorded here: the
+    // refusal log is the substrate T9's review-pattern summary reads, and
+    // hint-guided retries after a redaction block must stay visible.
+    async function logBlockedInvocation(permission: string, commandText: string, message: string, behaviors: string[], target?: string) {
+      if (!jevConfig) return
+      await logRefusal({
+        timestamp: new Date().toISOString(),
+        command: truncate(commandText, 2_000),
+        permission,
+        workspace: directory,
+        behaviors,
+        answers: {},
+        decision: { verdict: "deny", reason: truncate(message, 300), source: "static-block" },
+        target,
+      }, jevConfig)
+    }
+
     const cache = new Map<string, { expires: number; decision: Decision }>()
     const pending = new Map<string, Promise<Decision>>()
     // Tool-hook decisions handed to the permission layer by call id. Without
@@ -1405,8 +1422,10 @@ export default Plugin.define({
         const extra = serialized.reasons.length > 3 ? `; +${serialized.reasons.length - 3} more` : ""
         const detail = serialized.reasons.length > 0 ? ` (${shown}${extra})` : ""
         const hint = serialized.hint ? `. ${serialized.hint}` : ""
+        const message = `Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked${hint}`
         await log("warn", "Blocked operation with incomplete arguments", { tool, callID: event.id, reasons: serialized.reasons, hint: serialized.hint ?? null })
-        throw new Error(`Auto-reviewer cannot safely review incomplete ${tool} arguments${detail}; operation blocked${hint}`)
+        await logBlockedInvocation(tool, serialized.text, message, analysis.behaviors, fileTargetOf(toolInput) ?? undefined)
+        throw new Error(message)
       }
       const operation = serialized.text
       if (effectiveCwd) {
@@ -1498,6 +1517,7 @@ export default Plugin.define({
           event.message = projection.hits?.length
             ? `Auto-reviewer cannot safely review an incomplete permission request (${redactionReason("command", projection.hits)}); operation blocked`
             : "Auto-reviewer cannot safely review an incomplete permission request"
+          await logBlockedInvocation(event.action, command, event.message, analysis.behaviors)
           return
         }
         const decision = await decide(
